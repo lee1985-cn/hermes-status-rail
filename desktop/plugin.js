@@ -63,7 +63,7 @@ const MESSAGES = {
     'sets.rename': 'Rename',
     'sets.delete': 'Delete',
     'sets.video': 'Video',
-    'sets.poster': 'Poster',
+    'sets.poster': 'Change cover',
     'sets.remove': 'Remove',
     'sets.rotate': 'Auto rotate',
     'sets.manual': 'Manual',
@@ -73,7 +73,7 @@ const MESSAGES = {
     'sets.confirm': 'Delete this look and all its files?',
     'sets.uploading': 'Uploading…',
     'sets.files': 'States',
-    'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone).',
+    'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone). The cover is the clip’s first frame — tap a thumbnail to change one.',
     'sets.needBackend': 'Backend unavailable — update the plugin.'
   },
   zh: {
@@ -102,7 +102,7 @@ const MESSAGES = {
     'sets.rename': '改名',
     'sets.delete': '删除',
     'sets.video': '视频',
-    'sets.poster': '封面',
+    'sets.poster': '换封面',
     'sets.remove': '删',
     'sets.rotate': '自动轮换',
     'sets.manual': '手动',
@@ -112,7 +112,7 @@ const MESSAGES = {
     'sets.confirm': '删除这套和它的全部素材？',
     'sets.uploading': '上传中…',
     'sets.files': '五个状态',
-    'sets.hint': '一套 = 五个状态视频（待机 / 思考 / 干活 / 创作 / 里程碑）。',
+    'sets.hint': '一套 = 五个状态视频。封面自动取视频首帧，点缩略图可以手动换。',
     'sets.needBackend': '后端没就绪，先更新插件。'
   }
 }
@@ -402,6 +402,78 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
     )
   }
 
+  // First frame of the clip, grabbed in the renderer. Users pick one video file;
+  // the poster is an implementation detail, not something they should upload.
+  const grabPoster = file =>
+    new Promise(resolve => {
+      let url = ''
+      let settled = false
+      const finish = blob => {
+        if (settled) return
+        settled = true
+        try {
+          if (url) URL.revokeObjectURL(url)
+        } catch (e) {}
+        resolve(blob)
+      }
+      try {
+        url = URL.createObjectURL(file)
+      } catch (e) {
+        return finish(null)
+      }
+      const v = document.createElement('video')
+      v.preload = 'auto'
+      v.muted = true
+      v.playsInline = true
+      v.src = url
+      v.onloadedmetadata = () => {
+        // Nudge past frame 0: some encoders put a blank frame there.
+        try {
+          v.currentTime = Math.min(0.12, (v.duration || 1) * 0.04)
+        } catch (e) {}
+      }
+      v.onseeked = () => {
+        try {
+          const c = document.createElement('canvas')
+          c.width = v.videoWidth || 512
+          c.height = v.videoHeight || 512
+          c.getContext('2d').drawImage(v, 0, 0, c.width, c.height)
+          c.toBlob(b => finish(b), 'image/jpeg', 0.86)
+        } catch (e) {
+          finish(null)
+        }
+      }
+      v.onerror = () => finish(null)
+      setTimeout(() => finish(null), 6000)
+    })
+
+  // One file in, video + auto cover out. A failed grab only costs the poster:
+  // the clip still plays, it just starts without a placeholder.
+  const uploadVideo = (setId, state, file) => {
+    if (!file) return
+    run(`${setId}-${state}-video`, async () => {
+      const bytes = await file.arrayBuffer()
+      await rest(`/sets/${setId}/media/${state}?kind=video`, {
+        method: 'POST',
+        upload: {
+          filename: file.name || 'clip.mp4',
+          contentType: file.type || 'video/mp4',
+          bytes
+        }
+      })
+      const poster = await grabPoster(file)
+      if (!poster) return
+      await rest(`/sets/${setId}/media/${state}?kind=poster`, {
+        method: 'POST',
+        upload: {
+          filename: 'poster.jpg',
+          contentType: 'image/jpeg',
+          bytes: await poster.arrayBuffer()
+        }
+      })
+    })
+  }
+
   const pill = (label, onClick, opts = {}) =>
     jsx('button', {
       type: 'button',
@@ -475,7 +547,25 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
           borderTop: '1px solid var(--ui-border, rgba(127,127,127,.14))'
         },
         children: [
-          thumb(set, state),
+          // The cover is auto-grabbed from the clip; tapping the thumbnail is
+          // the optional escape hatch for a clip whose first frame is ugly.
+          jsx('label', {
+            title: tr(lang, 'sets.poster'),
+            style: { cursor: 'pointer', flex: '0 0 auto', display: 'block', lineHeight: 0 },
+            children: [
+              thumb(set, state),
+              jsx('input', {
+                type: 'file',
+                accept: 'image/jpeg,image/png,image/webp',
+                style: { display: 'none' },
+                onChange: e => {
+                  const f = e.target.files && e.target.files[0]
+                  e.target.value = ''
+                  upload(set.id, state, 'poster', f)
+                }
+              })
+            ]
+          }),
           jsxs('div', {
             style: { flex: '1 1 auto', minWidth: 0 },
             children: [
@@ -505,31 +595,7 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                 onChange: e => {
                   const f = e.target.files && e.target.files[0]
                   e.target.value = ''
-                  upload(set.id, state, 'video', f)
-                }
-              })
-            ]
-          }),
-          jsx('label', {
-            style: {
-              fontSize: 11,
-              padding: '3px 9px',
-              borderRadius: 999,
-              cursor: 'pointer',
-              border: '1px solid var(--ui-border, rgba(127,127,127,.3))',
-              color: 'var(--ui-text-secondary, #aaa)',
-              whiteSpace: 'nowrap'
-            },
-            children: [
-              upP ? '…' : tr(lang, 'sets.poster'),
-              jsx('input', {
-                type: 'file',
-                accept: 'image/jpeg,image/png,image/webp',
-                style: { display: 'none' },
-                onChange: e => {
-                  const f = e.target.files && e.target.files[0]
-                  e.target.value = ''
-                  upload(set.id, state, 'poster', f)
+                  uploadVideo(set.id, state, f)
                 }
               })
             ]
@@ -687,7 +753,10 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
       style: {
         width: 'min(420px, 94vw)',
         height: '100%',
-        background: 'var(--ui-bg, #14181f)',
+        // --ui-bg does not exist in the theme; elevated/editor are the real
+        // surface tokens. Hard-coding a dark fallback made dark text unreadable
+        // on light themes.
+        background: 'var(--ui-bg-elevated, var(--ui-bg-editor, var(--ui-surface-background, #1b1f27)))',
         color: 'var(--ui-text-primary, inherit)',
         borderLeft: '1px solid var(--ui-border, rgba(127,127,127,.25))',
         boxShadow: '-16px 0 40px -20px rgba(0,0,0,.6)',
