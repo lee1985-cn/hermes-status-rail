@@ -1,12 +1,21 @@
 """Hermes status rail — backend half.
 
 Mounted at /api/plugins/hermes-status-rail/:
-  GET /state               status snapshot (frontend polling fallback; also
-                           carries the `ui` block when the agent half is newer)
-  GET /config              resolved presentation settings (debug / debugging UI)
-  GET /assets/<rel path>   avatar media (mp4/jpg/png/svg); plugins cannot import
-                           media, so it is served from here
-  GET /health              self-check: where the state file and media dir are
+  GET /state                     status snapshot (frontend polling fallback; also
+                                 carries the `ui` block when the agent half is newer)
+  GET /config                    resolved presentation settings (debug / debugging UI)
+  GET /assets/<rel path>         avatar media (mp4/jpg/png/svg); plugins cannot import
+                                 media, so it is served from here
+  GET /health                    self-check: where the state file and media dir are
+  GET /sets                      list avatar sets and active/rotate metadata
+  POST /sets                     create a new avatar set
+  PATCH /sets/{set_id}           rename an avatar set
+  DELETE /sets/{set_id}          delete an avatar set and its media
+  PUT /sets/active               switch active avatar set
+  PUT /sets/rotate               update rotation mode and interval
+  POST /sets/{set_id}/media/{state}    upload state video or poster
+  DELETE /sets/{set_id}/media/{state}  delete state video or poster
+  GET /media/{set_id}/{state}    serve state video or poster from a set
 
 Settings come from plugin.yaml `config_schema` via config.yaml
 (`plugins.entries.hermes-status-rail.settings`), with defaults from config.defaults.json
@@ -16,10 +25,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
+import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 router = APIRouter()
@@ -38,6 +51,25 @@ _FALLBACK = {
 }
 
 _cache: dict = {"at": 0.0, "cfg": None}
+
+STATES = ("idle", "thinking", "working", "creating", "milestone")
+SET_ID_RE = r"^[a-z0-9][a-z0-9-]{0,31}$"
+VIDEO_EXT = {".mp4", ".webm"}
+POSTER_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+MAX_VIDEO_BYTES = 80 * 1024 * 1024
+MAX_POSTER_BYTES = 8 * 1024 * 1024
+
+_SET_ID_PATTERN = re.compile(SET_ID_RE)
+_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+_ROTATE_MODES = ("interval", "manual")
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 def _defaults() -> dict:
@@ -148,13 +180,201 @@ def _media_map(cfg: dict) -> dict:
 def _ui(cfg: dict) -> dict:
     name = str(cfg.get("display_name") or _FALLBACK["display_name"]).strip() or _FALLBACK["display_name"]
     avatar = "media" if str(cfg.get("avatar") or "").strip().lower() == "media" else "builtin"
+    # A look wins over the legacy media_map: uploading one must take effect
+    # without also flipping the avatar setting.
+    look = _active_look()
+    media = _media_map(cfg)
+    set_info = None
+    if look:
+        avatar = "media"
+        sid = look["id"]
+        base = f"/api/plugins/{PLUGIN_ID}/media/{sid}/"
+        media = {}
+        for st in STATES:
+            has_v = _find_media_file(sid, st, "video") is not None
+            has_p = _find_media_file(sid, st, "poster") is not None
+            media[st] = {
+                "video": f"{base}{st}?kind=video" if has_v else None,
+                "poster": f"{base}{st}?kind=poster" if has_p else None,
+            }
+        media["done"] = dict(media["idle"])
+        media["error"] = dict(media["idle"])
+        set_info = {"id": sid, "name": look.get("name") or sid}
     return {
         "name": name,
         "tagline": str(cfg.get("tagline") or ""),
         "language": _language(),
         "avatar": avatar,
-        "media": _media_map(cfg),
+        "media": media,
+        "set": set_info,
     }
+
+
+def _media_root() -> Path:
+    """Return the avatar-sets root directory under HERMES_HOME."""
+    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+    return home / "plugin-data" / PLUGIN_ID / "media"
+
+
+def _safe_media_path(*parts: str) -> Path:
+    """Resolve a path under MEDIA_ROOT and reject escapes with 403."""
+    root = _media_root().resolve()
+    target = root.joinpath(*parts).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise HTTPException(status_code=403, detail="outside media root")
+    return target
+
+
+def _validate_set_id(set_id: str) -> str:
+    """Validate set_id against SET_ID_RE or raise 400."""
+    if not isinstance(set_id, str) or not _SET_ID_PATTERN.fullmatch(set_id):
+        raise HTTPException(status_code=400, detail="bad set id")
+    return set_id
+
+
+def _validate_media_params(set_id: str, state: str, kind: str) -> tuple[str, str, str]:
+    """Validate set_id, state, and kind parameters or raise 400."""
+    _validate_set_id(set_id)
+    if state not in STATES:
+        raise HTTPException(status_code=400, detail="bad state")
+    if kind not in ("video", "poster"):
+        raise HTTPException(status_code=400, detail="bad kind")
+    return set_id, state, kind
+
+
+def _default_index() -> dict:
+    """Return a clean empty index structure."""
+    return {
+        "version": 1,
+        "active": None,
+        "rotate": {"mode": "manual", "every_min": 360},
+        "sets": [],
+    }
+
+
+def _clamp_every_min(value: object, fallback: int = 360) -> int:
+    """Clamp rotation interval minutes to 1..10080."""
+    if isinstance(value, bool):
+        return fallback
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return fallback
+    return max(1, min(10080, parsed))
+
+
+def _active_look() -> dict | None:
+    """Which look to render. Auto-rotate (interval) beats the stored active."""
+    index = _load_index()
+    sets = index.get("sets") or []
+    if not sets:
+        return None
+    rotate = index.get("rotate") or {}
+    if rotate.get("mode") == "interval" and len(sets) > 1:
+        every = _clamp_every_min(rotate.get("every_min"), 360)
+        return sets[int(time.time() // (every * 60)) % len(sets)]
+    active = index.get("active")
+    for item in sets:
+        if item.get("id") == active:
+            return item
+    return sets[0]
+
+
+def _load_index() -> dict:
+    """Load index.json safely; return empty defaults if missing or corrupt."""
+    path = _media_root() / "index.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return _default_index()
+    if not isinstance(raw, dict) or not isinstance(raw.get("sets"), list):
+        return _default_index()
+
+    raw_rotate = raw.get("rotate") if isinstance(raw.get("rotate"), dict) else {}
+    mode = raw_rotate.get("mode") if raw_rotate.get("mode") in _ROTATE_MODES else "manual"
+    every_min = _clamp_every_min(raw_rotate.get("every_min"), 360)
+
+    sets: list[dict] = []
+    seen_ids: set[str] = set()
+    for item in raw["sets"]:
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("id")
+        if not isinstance(sid, str) or not _SET_ID_PATTERN.fullmatch(sid) or sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        sets.append(
+            {
+                "id": sid,
+                "name": str(item.get("name") or sid),
+                "created": str(item.get("created") or ""),
+            }
+        )
+
+    active = raw.get("active")
+    if not isinstance(active, str) or active not in seen_ids:
+        active = None
+
+    return {
+        "version": 1,
+        "active": active,
+        "rotate": {"mode": mode, "every_min": every_min},
+        "sets": sets,
+    }
+
+
+def _save_index(data: dict) -> None:
+    """Atomically write index.json via index.json.tmp and os.replace."""
+    root = _media_root()
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = root / "index.json.tmp"
+    target = root / "index.json"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _find_set(index: dict, set_id: str) -> dict:
+    """Return the set metadata dict or raise 404."""
+    for item in index["sets"]:
+        if item["id"] == set_id:
+            return item
+    raise HTTPException(status_code=404, detail="unknown set")
+
+
+def _kind_extensions(kind: str) -> set[str]:
+    """Return allowed extensions for video or poster."""
+    return VIDEO_EXT if kind == "video" else POSTER_EXT
+
+
+def _kind_rel_parts(set_id: str, kind: str) -> tuple[str, ...]:
+    """Return path components relative to MEDIA_ROOT for a set's video or poster dir."""
+    return ("sets", set_id) if kind == "video" else ("sets", set_id, "posters")
+
+
+def _find_media_file(set_id: str, state: str, kind: str) -> tuple[Path, str, str] | None:
+    """Locate an existing media file for (set_id, state, kind) on disk."""
+    rel_parts = _kind_rel_parts(set_id, kind)
+    for ext in sorted(_kind_extensions(kind)):
+        candidate = _safe_media_path(*rel_parts, f"{state}{ext}")
+        if candidate.is_file():
+            rel_name = f"{state}{ext}" if kind == "video" else f"posters/{state}{ext}"
+            return candidate, ext, rel_name
+    return None
+
+
+def _scan_set_states(set_id: str) -> tuple[dict, bool]:
+    """Inspect disk files for all 5 states of a set and compute completeness."""
+    states: dict[str, dict[str, str | None]] = {}
+    complete = True
+    for st in STATES:
+        video = _find_media_file(set_id, st, "video")
+        poster = _find_media_file(set_id, st, "poster")
+        video_rel = video[2] if video else None
+        poster_rel = poster[2] if poster else None
+        if video_rel is None:
+            complete = False
+        states[st] = {"video": video_rel, "poster": poster_rel}
+    return states, complete
 
 
 @router.get("/health")
@@ -228,3 +448,201 @@ async def asset(rel_path: str):
     }.get(suffix, "application/octet-stream")
     # Short cache: replacing media under the same name must show up soon.
     return FileResponse(str(target), media_type=media, headers={"Cache-Control": "public, max-age=600"})
+
+
+@router.get("/sets")
+async def list_sets():
+    """Return all avatar sets, their on-disk state media, and rotation settings."""
+    index = _load_index()
+    enriched = []
+    for entry in index["sets"]:
+        states, complete = _scan_set_states(entry["id"])
+        enriched.append(
+            {
+                "id": entry["id"],
+                "name": entry["name"],
+                "created": entry["created"],
+                "complete": complete,
+                "states": states,
+            }
+        )
+    return {
+        "active": index["active"],
+        "rotate": index["rotate"],
+        "sets": enriched,
+    }
+
+
+@router.post("/sets", status_code=201)
+async def create_set(payload: dict | None = Body(default=None)):
+    """Create a new avatar set directory and register it in index.json."""
+    index = _load_index()
+    raw_name = (payload or {}).get("name") if isinstance(payload, dict) else ""
+    name = str(raw_name or "").strip() or f"Set {len(index['sets']) + 1}"
+
+    existing_ids = {item["id"] for item in index["sets"]}
+    set_id = f"set-{secrets.token_hex(4)}"
+    while set_id in existing_ids:
+        set_id = f"set-{secrets.token_hex(4)}"
+
+    set_dir = _safe_media_path("sets", set_id)
+    posters_dir = _safe_media_path("sets", set_id, "posters")
+    set_dir.mkdir(parents=True, exist_ok=True)
+    posters_dir.mkdir(parents=True, exist_ok=True)
+
+    created = datetime.now().astimezone().isoformat(timespec="seconds")
+    index["sets"].append({"id": set_id, "name": name, "created": created})
+    if index["active"] is None:
+        index["active"] = set_id
+    _save_index(index)
+    return {"id": set_id, "name": name}
+
+
+@router.put("/sets/active")
+async def set_active(payload: dict = Body(...)):
+    """Set the active avatar set id."""
+    raw_id = payload.get("id")
+    set_id = _validate_set_id(raw_id if isinstance(raw_id, str) else "")
+    index = _load_index()
+    _find_set(index, set_id)
+    index["active"] = set_id
+    _save_index(index)
+    return {"active": set_id}
+
+
+@router.put("/sets/rotate")
+async def set_rotate(payload: dict | None = Body(default=None)):
+    """Update rotation mode and/or interval minutes."""
+    data = payload or {}
+    index = _load_index()
+    rotate = dict(index["rotate"])
+
+    if "mode" in data and data["mode"] is not None:
+        if data["mode"] not in _ROTATE_MODES:
+            raise HTTPException(status_code=400, detail="bad mode")
+        rotate["mode"] = data["mode"]
+
+    if "every_min" in data and data["every_min"] is not None:
+        raw_min = data["every_min"]
+        if isinstance(raw_min, bool):
+            raise HTTPException(status_code=400, detail="bad every_min")
+        try:
+            parsed = int(raw_min)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="bad every_min") from exc
+        rotate["every_min"] = max(1, min(10080, parsed))
+
+    index["rotate"] = rotate
+    _save_index(index)
+    return rotate
+
+
+@router.patch("/sets/{set_id:path}")
+async def rename_set(set_id: str, payload: dict = Body(...)):
+    """Rename an existing avatar set."""
+    _validate_set_id(set_id)
+    index = _load_index()
+    entry = _find_set(index, set_id)
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="bad name")
+    entry["name"] = name
+    _save_index(index)
+    return {"id": set_id, "name": name}
+
+
+@router.post("/sets/{set_id:path}/media/{state}")
+async def upload_set_media(
+    set_id: str,
+    state: str,
+    kind: str = Query(default="video"),
+    file: UploadFile = File(...),
+):
+    """Upload a state video or poster into a set under a fixed filename."""
+    _validate_media_params(set_id, state, kind)
+    index = _load_index()
+    _find_set(index, set_id)
+
+    ext = Path(file.filename or "").suffix.lower()
+    allowed = _kind_extensions(kind)
+    if ext not in allowed:
+        raise HTTPException(status_code=400, detail="bad file type")
+
+    max_bytes = MAX_VIDEO_BYTES if kind == "video" else MAX_POSTER_BYTES
+    rel_parts = _kind_rel_parts(set_id, kind)
+    dest_dir = _safe_media_path(*rel_parts)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = _safe_media_path(*rel_parts, f"{state}{ext}")
+    tmp_path = _safe_media_path(*rel_parts, f".{state}.{kind}.tmp")
+
+    total = 0
+    try:
+        with tmp_path.open("wb") as out:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="file too large")
+                out.write(chunk)
+        for old_ext in allowed:
+            old_path = _safe_media_path(*rel_parts, f"{state}{old_ext}")
+            if old_path != dest_path:
+                old_path.unlink(missing_ok=True)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    written = dest_path.stat().st_size
+    rel_file = f"{state}{ext}" if kind == "video" else f"posters/{state}{ext}"
+    return {"state": state, "kind": kind, "file": rel_file, "bytes": written}
+
+
+@router.delete("/sets/{set_id:path}/media/{state}")
+async def delete_set_media(set_id: str, state: str, kind: str = Query(default="video")):
+    """Delete all files for a set's given state and media kind."""
+    _validate_media_params(set_id, state, kind)
+    index = _load_index()
+    _find_set(index, set_id)
+
+    rel_parts = _kind_rel_parts(set_id, kind)
+    for ext in _kind_extensions(kind):
+        target = _safe_media_path(*rel_parts, f"{state}{ext}")
+        target.unlink(missing_ok=True)
+    return {"ok": True}
+
+
+@router.delete("/sets/{set_id:path}")
+async def delete_set(set_id: str):
+    """Delete an avatar set directory and fall back active if needed."""
+    _validate_set_id(set_id)
+    index = _load_index()
+    _find_set(index, set_id)
+
+    index["sets"] = [item for item in index["sets"] if item["id"] != set_id]
+    if index["active"] == set_id:
+        index["active"] = index["sets"][0]["id"] if index["sets"] else None
+
+    set_dir = _safe_media_path("sets", set_id)
+    if set_dir.exists():
+        shutil.rmtree(set_dir)
+    _save_index(index)
+    return {"ok": True, "active": index["active"]}
+
+
+@router.get("/media/{set_id:path}/{state}")
+async def get_set_media(set_id: str, state: str, kind: str = Query(default="video")):
+    """Serve a set's state video or poster with short cache headers."""
+    _validate_media_params(set_id, state, kind)
+    found = _find_media_file(set_id, state, kind)
+    if found is None:
+        raise HTTPException(status_code=404, detail="not found")
+    target, ext, _ = found
+    media_type = _MEDIA_TYPES.get(ext, "application/octet-stream")
+    return FileResponse(
+        str(target),
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=60"},
+    )

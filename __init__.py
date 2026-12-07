@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -229,17 +230,92 @@ def _assets_dir_value() -> str:
     return str(_ROOT / "assets")
 
 
+_LOOK_STATES = ("idle", "thinking", "working", "creating", "milestone")
+_LOOK_VIDEO_EXT = (".mp4", ".webm")
+_LOOK_POSTER_EXT = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _looks_dir() -> Path:
+    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+    return home / "plugin-data" / PLUGIN_ID / "media"
+
+
+def _looks_index() -> dict:
+    try:
+        data = json.loads((_looks_dir() / "index.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _active_set():
+    """Which look to render. Auto-rotate (interval) beats the stored active."""
+    data = _looks_index()
+    sets = [s for s in (data.get("sets") or []) if isinstance(s, dict) and s.get("id")]
+    if not sets:
+        return None
+    rotate = data.get("rotate") if isinstance(data.get("rotate"), dict) else {}
+    if str(rotate.get("mode") or "") == "interval" and len(sets) > 1:
+        try:
+            every = max(1, int(rotate.get("every_min") or 360))
+        except Exception:
+            every = 360
+        return sets[int(time.time() // (every * 60)) % len(sets)]
+    active = data.get("active")
+    for item in sets:
+        if item.get("id") == active:
+            return item
+    return sets[0]
+
+
+def _set_media(set_id: str) -> dict:
+    """Per-state media URLs for one look — only for files that exist on disk,
+    so a missing clip falls through to the builtin avatar instead of a 404."""
+    root = _looks_dir() / "sets" / set_id
+    videos, posters = set(), set()
+    try:
+        for p in root.iterdir():
+            if p.is_file() and p.suffix.lower() in _LOOK_VIDEO_EXT:
+                videos.add(p.stem)
+    except Exception:
+        pass
+    try:
+        for p in (root / "posters").iterdir():
+            if p.is_file() and p.suffix.lower() in _LOOK_POSTER_EXT:
+                posters.add(p.stem)
+    except Exception:
+        pass
+    base = f"/api/plugins/{PLUGIN_ID}/media/{set_id}/"
+    out = {}
+    for state in _LOOK_STATES:
+        out[state] = {
+            "video": f"{base}{state}?kind=video" if state in videos else None,
+            "poster": f"{base}{state}?kind=poster" if state in posters else None,
+        }
+    out["done"] = dict(out["idle"])
+    out["error"] = dict(out["idle"])
+    return out
+
+
 def _ui() -> dict:
     """Presentation config the frontend needs (also served by /state)."""
     name = str(_CFG.get("display_name") or _FALLBACK["display_name"]).strip() or _FALLBACK["display_name"]
     avatar = "media" if str(_CFG.get("avatar") or "").strip().lower() == "media" else "builtin"
+    # A look wins over the legacy media_map: uploading one is the whole point,
+    # and it must take effect without also flipping the avatar setting.
+    look = _active_set()
+    set_info = None
+    if look:
+        avatar = "media"
+        set_info = {"id": look.get("id"), "name": look.get("name") or look.get("id")}
     return {
         "name": name,
         "tagline": str(_CFG.get("tagline") or ""),
         "language": _LANG,
         "avatar": avatar,
         "assets_dir": _assets_dir_value(),
-        "media": _media_map(),
+        "media": _set_media(look["id"]) if look else _media_map(),
+        "set": set_info,
     }
 
 

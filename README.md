@@ -82,6 +82,21 @@ videos/milestone.mp4 posters/milestone.jpg
 poster, then to the built-in avatar — the rail never breaks on a missing video. `done` and `error`
 reuse the `idle` media.
 
+### Looks — several avatars, managed from the rail
+
+A **look** is one character or one outfit: five clips for the five states. Looks are managed inside
+the plugin — click **Looks** in the rail header, then upload, name, switch and delete. No config
+file editing, no absolute paths, nothing to place by hand.
+
+- Storage: `<hermes home>/plugin-data/hermes-status-rail/media/sets/<id>/` + `index.json`
+- Per state: one clip (`mp4`/`webm`, ≤ 80 MB) and an optional poster (`jpg`/`png`/`webp`, ≤ 8 MB)
+- Uploading a look switches `avatar` to `media` automatically — there is no second switch to flip
+- **Auto rotate** cycles whole looks, not single clips: every N minutes (default 360) the rail moves
+  to the next look. The slot is derived from the clock, so every device shows the same look at the
+  same moment, and a refresh never jumps
+- `media_dir` / `media_map` keep working as the fallback when no look exists, so existing setups
+  are untouched
+
 ## How it works
 
 The package has three parts, each loaded by a different process — you never touch them unless you are

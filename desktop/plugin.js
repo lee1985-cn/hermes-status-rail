@@ -53,7 +53,28 @@ const MESSAGES = {
     'history.empty': 'Nothing yet',
     'updated': when => `Updated ${when}`,
     'preview.title': 'Preview state (this card only)',
-    'preview.on': 'preview'
+    'preview.on': 'preview',
+    'sets.manage': 'Looks',
+    'sets.title': 'Looks',
+    'sets.new': 'New look',
+    'sets.empty': 'No looks yet',
+    'sets.use': 'Use',
+    'sets.active': 'active',
+    'sets.rename': 'Rename',
+    'sets.delete': 'Delete',
+    'sets.video': 'Video',
+    'sets.poster': 'Poster',
+    'sets.remove': 'Remove',
+    'sets.rotate': 'Auto rotate',
+    'sets.manual': 'Manual',
+    'sets.every': 'Every',
+    'sets.minutes': 'min',
+    'sets.close': 'Close',
+    'sets.confirm': 'Delete this look and all its files?',
+    'sets.uploading': 'Uploading…',
+    'sets.files': 'States',
+    'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone).',
+    'sets.needBackend': 'Backend unavailable — update the plugin.'
   },
   zh: {
     'pane.title': '助手',
@@ -71,7 +92,28 @@ const MESSAGES = {
     'history.empty': '还没动手',
     'updated': when => `更新于 ${when}`,
     'preview.title': '预览状态（只影响这块卡片）',
-    'preview.on': '预览中'
+    'preview.on': '预览中',
+    'sets.manage': '形象',
+    'sets.title': '形象套',
+    'sets.new': '新建一套',
+    'sets.empty': '还没有形象套',
+    'sets.use': '使用',
+    'sets.active': '当前',
+    'sets.rename': '改名',
+    'sets.delete': '删除',
+    'sets.video': '视频',
+    'sets.poster': '封面',
+    'sets.remove': '删',
+    'sets.rotate': '自动轮换',
+    'sets.manual': '手动',
+    'sets.every': '每',
+    'sets.minutes': '分钟',
+    'sets.close': '关闭',
+    'sets.confirm': '删除这套和它的全部素材？',
+    'sets.uploading': '上传中…',
+    'sets.files': '五个状态',
+    'sets.hint': '一套 = 五个状态视频（待机 / 思考 / 干活 / 创作 / 里程碑）。',
+    'sets.needBackend': '后端没就绪，先更新插件。'
   }
 }
 
@@ -101,7 +143,20 @@ const PLAN_DONE_TTL_MS = 60 * 1000
 const OWN_PLAN_TTL_MS = 24 * 60 * 60 * 1000
 
 const BASE = '/api/plugins/hermes-status-rail/assets/'
-const asset = p => BASE + p
+// Absolute paths (the per-set media routes) pass through untouched; legacy
+// relative paths still resolve under the assets dir.
+const asset = p => (!p ? '' : String(p).startsWith('/') ? String(p) : BASE + p)
+
+// ctx.rest captured in register(): the sanctioned door to our own backend
+// namespace. The component tree lives at module level, so it needs this handle.
+// Supports { method, body, upload } — upload is a single-file multipart post.
+let REST = null
+// pull() from register(): the rail's own refresh, reused after a look switch.
+let PULL = null
+const rest = (path, opts) => {
+  if (!REST) return Promise.reject(new Error('plugin backend not ready'))
+  return Promise.resolve(REST(path, opts))
+}
 
 const ts = v => {
   const t = Date.parse(v || '')
@@ -285,6 +340,444 @@ function Avatar({ ui, state, color, name, busy }) {
   return jsx(BuiltinAvatar, { color, name, busy })
 }
 
+/* ── 形象套（Looks）──────────────────────────────────────────────────────
+   一套 = 一个形象/服饰的 5 个状态视频。面板从侧栏打开，用右侧抽屉铺开，
+   不受 280px 栏宽限制。所有改动都走 ctx.rest，改完重拉清单 + 让侧栏重拉
+   /state，头像立刻跟着换。 */
+const STATE5 = ['idle', 'thinking', 'working', 'creating', 'milestone']
+
+function SetsPanel({ open, onClose, lang, onChanged }) {
+  const [info, setInfo] = useState(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState('')
+  const [renaming, setRenaming] = useState('')
+  const [draft, setDraft] = useState('')
+
+  const load = () => {
+    rest('/sets')
+      .then(d => {
+        setInfo(d)
+        setErr('')
+      })
+      .catch(e => setErr(String((e && e.message) || e)))
+  }
+
+  useEffect(() => {
+    if (open) load()
+  }, [open])
+
+  if (!open) return null
+
+  const sets = info && Array.isArray(info.sets) ? info.sets : []
+  const activeId = info ? info.active : null
+  const rotate = (info && info.rotate) || { mode: 'manual', every_min: 360 }
+  const active = sets.find(s => s.id === activeId) || sets[0] || null
+
+  const run = (key, fn) => {
+    setBusy(key)
+    setErr('')
+    Promise.resolve()
+      .then(fn)
+      .then(() => {
+        load()
+        if (onChanged) onChanged()
+      })
+      .catch(e => setErr(String((e && e.message) || e)))
+      .then(() => setBusy(''))
+  }
+
+  const upload = (setId, state, kind, file) => {
+    if (!file) return
+    run(`${setId}-${state}-${kind}`, () =>
+      file.arrayBuffer().then(bytes =>
+        rest(`/sets/${setId}/media/${state}?kind=${kind}`, {
+          method: 'POST',
+          upload: {
+            filename: file.name || (kind === 'video' ? 'clip.mp4' : 'poster.jpg'),
+            contentType: file.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg'),
+            bytes
+          }
+        })
+      )
+    )
+  }
+
+  const pill = (label, onClick, opts = {}) =>
+    jsx('button', {
+      type: 'button',
+      onClick,
+      disabled: Boolean(opts.disabled),
+      style: {
+        font: 'inherit',
+        fontSize: 11,
+        padding: '3px 9px',
+        borderRadius: 999,
+        cursor: opts.disabled ? 'default' : 'pointer',
+        opacity: opts.disabled ? 0.4 : 1,
+        border: `1px solid ${opts.accent || 'var(--ui-border, rgba(127,127,127,.3))'}`,
+        background: opts.solid ? 'var(--ui-surface-2, rgba(127,127,127,.14))' : 'transparent',
+        color: opts.accent || 'var(--ui-text-secondary, #aaa)',
+        whiteSpace: 'nowrap'
+      },
+      children: label
+    })
+
+  const mediaUrl = (setId, state, kind) =>
+    `/api/plugins/${PLUGIN_ID}/media/${setId}/${state}?kind=${kind}`
+
+  const thumb = (set, state) => {
+    const has = (set.states && set.states[state]) || {}
+    if (has.poster) {
+      return jsx('img', {
+        src: mediaUrl(set.id, state, 'poster'),
+        alt: '',
+        style: {
+          width: 40,
+          height: 40,
+          borderRadius: 8,
+          objectFit: 'cover',
+          flex: '0 0 auto',
+          border: '1px solid var(--ui-border, rgba(127,127,127,.25))'
+        }
+      })
+    }
+    return jsx('div', {
+      style: {
+        width: 40,
+        height: 40,
+        borderRadius: 8,
+        flex: '0 0 auto',
+        border: '1px dashed var(--ui-border, rgba(127,127,127,.35))',
+        background: has.video ? `${COLORS[state] || '#888'}22` : 'transparent',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        fontSize: 11,
+        color: has.video ? COLORS[state] || '#888' : 'var(--ui-text-tertiary, #888)'
+      },
+      children: has.video ? '✓' : '—'
+    })
+  }
+
+  const stateRow = (set, state) => {
+    const has = (set.states && set.states[state]) || {}
+    const key = `${set.id}-${state}`
+    const upV = busy === `${key}-video`
+    const upP = busy === `${key}-poster`
+    return jsxs(
+      'div',
+      {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          padding: '7px 0',
+          borderTop: '1px solid var(--ui-border, rgba(127,127,127,.14))'
+        },
+        children: [
+          thumb(set, state),
+          jsxs('div', {
+            style: { flex: '1 1 auto', minWidth: 0 },
+            children: [
+              jsx('div', { style: { fontSize: 12, fontWeight: 600 }, children: tr(lang, `state.${state}`) }),
+              jsx('div', {
+                style: { fontSize: 10, color: 'var(--ui-text-tertiary, #888)' },
+                children: has.video ? (has.poster ? 'video + poster' : 'video') : has.poster ? 'poster' : '—'
+              })
+            ]
+          }),
+          jsx('label', {
+            style: {
+              fontSize: 11,
+              padding: '3px 9px',
+              borderRadius: 999,
+              cursor: 'pointer',
+              border: `1px solid ${has.video ? 'var(--ui-border, rgba(127,127,127,.3))' : (COLORS[state] || '#888') + '66'}`,
+              color: has.video ? 'var(--ui-text-secondary, #aaa)' : COLORS[state] || '#aaa',
+              whiteSpace: 'nowrap'
+            },
+            children: [
+              upV ? tr(lang, 'sets.uploading') : tr(lang, 'sets.video'),
+              jsx('input', {
+                type: 'file',
+                accept: 'video/mp4,video/webm',
+                style: { display: 'none' },
+                onChange: e => {
+                  const f = e.target.files && e.target.files[0]
+                  e.target.value = ''
+                  upload(set.id, state, 'video', f)
+                }
+              })
+            ]
+          }),
+          jsx('label', {
+            style: {
+              fontSize: 11,
+              padding: '3px 9px',
+              borderRadius: 999,
+              cursor: 'pointer',
+              border: '1px solid var(--ui-border, rgba(127,127,127,.3))',
+              color: 'var(--ui-text-secondary, #aaa)',
+              whiteSpace: 'nowrap'
+            },
+            children: [
+              upP ? '…' : tr(lang, 'sets.poster'),
+              jsx('input', {
+                type: 'file',
+                accept: 'image/jpeg,image/png,image/webp',
+                style: { display: 'none' },
+                onChange: e => {
+                  const f = e.target.files && e.target.files[0]
+                  e.target.value = ''
+                  upload(set.id, state, 'poster', f)
+                }
+              })
+            ]
+          }),
+          has.video || has.poster
+            ? pill('✕', () => {
+                if (has.video) run(`${key}-video`, () => rest(`/sets/${set.id}/media/${state}?kind=video`, { method: 'DELETE' }))
+                if (has.poster) run(`${key}-poster`, () => rest(`/sets/${set.id}/media/${state}?kind=poster`, { method: 'DELETE' }))
+              }, { disabled: Boolean(busy) })
+            : null
+        ]
+      },
+      state
+    )
+  }
+
+  const setRow = set =>
+    jsxs(
+      'div',
+      {
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          padding: '7px 9px',
+          borderRadius: 10,
+          border: `1px solid ${set.id === activeId ? (COLORS.idle + '55') : 'var(--ui-border, rgba(127,127,127,.22))'}`,
+          background: set.id === activeId ? 'var(--ui-surface-2, rgba(127,127,127,.10))' : 'transparent'
+        },
+        children: [
+          renaming === set.id
+            ? jsx('input', {
+                autoFocus: true,
+                value: draft,
+                onChange: e => setDraft(e.target.value),
+                onKeyDown: e => {
+                  if (e.key === 'Enter') {
+                    run(`rename-${set.id}`, () => rest(`/sets/${set.id}`, { method: 'PATCH', body: { name: draft.trim() || set.name } }))
+                    setRenaming('')
+                  } else if (e.key === 'Escape') setRenaming('')
+                },
+                style: {
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  font: 'inherit',
+                  fontSize: 12,
+                  padding: '3px 7px',
+                  borderRadius: 7,
+                  border: '1px solid var(--ui-border, rgba(127,127,127,.35))',
+                  background: 'var(--ui-surface-1, rgba(127,127,127,.08))',
+                  color: 'var(--ui-text-primary, inherit)'
+                }
+              })
+            : jsxs('div', {
+                style: { flex: '1 1 auto', minWidth: 0 },
+                children: [
+                  jsx('div', {
+                    style: {
+                      fontSize: 12,
+                      fontWeight: 600,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: set.name || set.id
+                  }),
+                  jsx('div', {
+                    style: { fontSize: 10, color: 'var(--ui-text-tertiary, #888)' },
+                    children: set.id === activeId ? tr(lang, 'sets.active') : `${set.complete ? '5/5' : ''}`
+                  })
+                ]
+              }),
+          renaming === set.id
+            ? pill('✓', () => {
+                run(`rename-${set.id}`, () => rest(`/sets/${set.id}`, { method: 'PATCH', body: { name: draft.trim() || set.name } }))
+                setRenaming('')
+              })
+            : [
+                set.id === activeId
+                  ? null
+                  : pill(tr(lang, 'sets.use'), () =>
+                      run(`use-${set.id}`, () => rest('/sets/active', { method: 'PUT', body: { id: set.id } }))
+                    ),
+                pill('✎', () => {
+                  setRenaming(set.id)
+                  setDraft(set.name || set.id)
+                }),
+                pill('✕', () => {
+                  if (window.confirm(tr(lang, 'sets.confirm'))) {
+                    run(`del-${set.id}`, () => rest(`/sets/${set.id}`, { method: 'DELETE' }))
+                  }
+                })
+              ]
+        ]
+      },
+      set.id
+    )
+
+  const rotateRow = () =>
+    jsxs('div', {
+      style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+      children: [
+        jsx('span', { style: { fontSize: 11, color: 'var(--ui-text-tertiary, #888)' }, children: tr(lang, 'sets.rotate') }),
+        pill(tr(lang, 'sets.rotate'), () =>
+          run('rot-auto', () => rest('/sets/rotate', { method: 'PUT', body: { mode: 'interval', every_min: rotate.every_min || 360 } }))
+        , rotate.mode === 'interval' ? { accent: COLORS.idle, solid: true } : {}),
+        pill(tr(lang, 'sets.manual'), () =>
+          run('rot-manual', () => rest('/sets/rotate', { method: 'PUT', body: { mode: 'manual', every_min: rotate.every_min || 360 } }))
+        , rotate.mode !== 'interval' ? { accent: COLORS.idle, solid: true } : {}),
+        rotate.mode === 'interval'
+          ? jsxs('span', {
+              style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--ui-text-tertiary, #888)' },
+              children: [
+                jsx('span', { children: tr(lang, 'sets.every') }),
+                jsx('input', {
+                  type: 'number',
+                  min: 1,
+                  max: 10080,
+                  defaultValue: rotate.every_min || 360,
+                  onBlur: e => {
+                    const v = Math.max(1, Math.min(10080, Math.round(Number(e.target.value) || 360)))
+                    if (v !== rotate.every_min) run('rot-min', () => rest('/sets/rotate', { method: 'PUT', body: { mode: 'interval', every_min: v } }))
+                  },
+                  style: {
+                    width: 54,
+                    font: 'inherit',
+                    fontSize: 11,
+                    padding: '2px 6px',
+                    borderRadius: 7,
+                    border: '1px solid var(--ui-border, rgba(127,127,127,.3))',
+                    background: 'var(--ui-surface-1, rgba(127,127,127,.08))',
+                    color: 'var(--ui-text-primary, inherit)'
+                  }
+                }),
+                jsx('span', { children: tr(lang, 'sets.minutes') })
+              ]
+            })
+          : null
+      ]
+    })
+
+  return jsxs('div', {
+    style: {
+      position: 'fixed',
+      inset: 0,
+      zIndex: 9998,
+      background: 'rgba(0,0,0,.42)',
+      display: 'flex',
+      justifyContent: 'flex-end'
+    },
+    onClick: e => {
+      if (e.target === e.currentTarget) onClose()
+    },
+    children: jsxs('div', {
+      style: {
+        width: 'min(420px, 94vw)',
+        height: '100%',
+        background: 'var(--ui-bg, #14181f)',
+        color: 'var(--ui-text-primary, inherit)',
+        borderLeft: '1px solid var(--ui-border, rgba(127,127,127,.25))',
+        boxShadow: '-16px 0 40px -20px rgba(0,0,0,.6)',
+        display: 'flex',
+        flexDirection: 'column',
+        fontSize: 12,
+        overflow: 'hidden'
+      },
+      children: [
+        jsxs('div', {
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '14px 16px 10px',
+            flex: '0 0 auto'
+          },
+          children: [
+            jsx('span', { style: { fontWeight: 650, fontSize: 14 }, children: tr(lang, 'sets.title') }),
+            jsx('span', {
+              style: { marginLeft: 'auto' },
+              children: pill('✕', onClose)
+            })
+          ]
+        }),
+        jsxs('div', {
+          style: {
+            flex: '1 1 auto',
+            overflowY: 'auto',
+            padding: '0 16px 20px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10
+          },
+          children: [
+            err
+              ? jsx('div', {
+                  style: {
+                    fontSize: 11,
+                    color: '#ff5d5d',
+                    border: '1px solid #ff5d5d55',
+                    background: '#ff5d5d14',
+                    borderRadius: 8,
+                    padding: '6px 9px',
+                    wordBreak: 'break-word'
+                  },
+                  children: err
+                })
+              : null,
+            jsx('div', {
+              style: { fontSize: 10.5, color: 'var(--ui-text-tertiary, #888)', lineHeight: 1.5 },
+              children: tr(lang, 'sets.hint')
+            }),
+            sets.length
+              ? jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 }, children: sets.map(setRow) })
+              : jsx('div', {
+                  style: { fontSize: 11.5, color: 'var(--ui-text-tertiary, #888)', padding: '10px 0' },
+                  children: tr(lang, 'sets.empty')
+                }),
+            jsx('div', {
+              style: { display: 'flex', gap: 6 },
+              children: pill('+ ' + tr(lang, 'sets.new'), () =>
+                run('new', () => rest('/sets', { method: 'POST', body: { name: '' } }))
+              , { accent: COLORS.idle })
+            }),
+            rotateRow(),
+            active
+              ? jsxs('div', {
+                  style: { marginTop: 4 },
+                  children: [
+                    jsxs('div', {
+                      style: {
+                        fontSize: 10.5,
+                        color: 'var(--ui-text-tertiary, #888)',
+                        padding: '8px 0 2px',
+                        letterSpacing: 0.3
+                      },
+                      children: [tr(lang, 'sets.files'), ' · ', active.name || active.id]
+                    }),
+                    jsx('div', { children: STATE5.map(s => stateRow(active, s)) })
+                  ]
+                })
+              : null
+          ]
+        })
+      ]
+    })
+  })
+}
+
 function EmmaRail() {
   const data = useValue($rail)
   const [, setTick] = useState(0)
@@ -299,6 +792,7 @@ function EmmaRail() {
   }, [])
 
   const [preview, setPreview] = useState(null)
+  const [setsOpen, setSetsOpen] = useState(false)
   const now = Date.now()
   const liveState = data ? effectiveState(data, now) : 'idle'
   const state = preview || liveState
@@ -342,7 +836,7 @@ function EmmaRail() {
 
       // Name row
       jsxs('div', {
-        style: { display: 'flex', alignItems: 'baseline', gap: 6, flex: '0 0 auto' },
+        style: { display: 'flex', alignItems: 'center', gap: 6, flex: '0 0 auto' },
         children: [
           jsx('span', { style: { fontWeight: 600, fontSize: 13 }, children: name }),
           tagline
@@ -350,7 +844,30 @@ function EmmaRail() {
                 style: { color: 'var(--ui-text-tertiary, #888)', fontSize: 11 },
                 children: `· ${tagline}`
               })
-            : null
+            : null,
+          jsx('button', {
+            type: 'button',
+            onClick: () => {
+              try {
+                if (typeof haptic === 'function') haptic('tap')
+              } catch (e) {}
+              setSetsOpen(true)
+            },
+            title: tr(lang, 'sets.manage'),
+            style: {
+              marginLeft: 'auto',
+              font: 'inherit',
+              fontSize: 10.5,
+              padding: '1px 8px',
+              borderRadius: 999,
+              cursor: 'pointer',
+              border: '1px solid var(--ui-border, rgba(127,127,127,.3))',
+              background: 'transparent',
+              color: 'var(--ui-text-tertiary, #888)',
+              whiteSpace: 'nowrap'
+            },
+            children: tr(lang, 'sets.manage')
+          })
         ]
       }),
 
@@ -581,6 +1098,15 @@ function EmmaRail() {
       jsx('div', {
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-tertiary, #888)', textAlign: 'right' },
         children: gateway === 'open' ? name : `gateway: ${gateway}`
+      }),
+
+      jsx(SetsPanel, {
+        open: setsOpen,
+        onClose: () => setSetsOpen(false),
+        lang,
+        onChanged: () => {
+          if (typeof PULL === 'function') PULL()
+        }
       })
     ]
   })
@@ -683,6 +1209,10 @@ export default {
         .then(apply)
         .catch(() => {})
     }
+    // Expose the plugin's own REST door + refresh to the module-level component
+    // tree (the looks panel needs both; ctx is only in scope here).
+    REST = ctx.rest
+    PULL = pull
     pull()
     ctx.setInterval(pull, 2000)
     ctx.onEvent('plugin.hermes-status-rail.state', ev => apply(ev && (ev.payload || ev)))
