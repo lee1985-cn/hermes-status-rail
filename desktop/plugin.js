@@ -713,7 +713,17 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                 set.id === activeId
                   ? null
                   : pill(tr(lang, 'sets.use'), () =>
-                      run(`use-${set.id}`, () => rest('/sets/active', { method: 'PUT', body: { id: set.id } }))
+                      run(`use-${set.id}`, async () => {
+                        await rest('/sets/active', { method: 'PUT', body: { id: set.id } })
+                        // Picking a look by hand means "show this one now": leaving
+                        // rotation on would move away from it at the next slot.
+                        if (rotate.mode === 'interval') {
+                          await rest('/sets/rotate', {
+                            method: 'PUT',
+                            body: { mode: 'manual', every_min: rotate.every_min || 360 }
+                          })
+                        }
+                      })
                     ),
                 pill('✎', () => {
                   setRenaming(set.id)
