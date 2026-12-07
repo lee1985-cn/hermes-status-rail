@@ -276,8 +276,11 @@ function BuiltinAvatar({ color, name, busy }) {
 }
 
 /** media avatar with a fallback chain: video → poster → builtin. */
-function Avatar({ ui, state, color, name, busy }) {
-  const media = (ui.media && ui.media[state]) || {}
+function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
+  // An override comes from the live /sets lookup and wins over the (possibly
+  // stale) `ui` block written by the agent half — switching a look must not
+  // wait for the next agent turn to rewrite state.json.
+  const media = mediaOverride || (ui.media && ui.media[state]) || {}
   const key = `${media.video || ''}|${media.poster || ''}`
   const [videoFailed, setVideoFailed] = useState(false)
   const [posterFailed, setPosterFailed] = useState(false)
@@ -294,7 +297,7 @@ function Avatar({ ui, state, color, name, busy }) {
     setAttempt(0)
   }, [key])
 
-  if (ui.avatar !== 'media') {
+  if (!mediaOverride && ui.avatar !== 'media') {
     return jsx(BuiltinAvatar, { color, name, busy })
   }
 
@@ -874,6 +877,28 @@ function EmmaRail() {
 
   const [preview, setPreview] = useState(null)
   const [setsOpen, setSetsOpen] = useState(false)
+  // Live look list. state.json's `ui` block is written by the agent half, so it
+  // only catches up after an agent turn — switching a look must not wait for
+  // that. /sets reads index.json on every call.
+  const [looks, setLooks] = useState(null)
+
+  // Poll the look list a bit slower than /state: it scans a few files server-side.
+  useEffect(() => {
+    let alive = true
+    const load = () => {
+      rest('/sets')
+        .then(d => {
+          if (alive) setLooks(d)
+        })
+        .catch(() => {})
+    }
+    load()
+    const timer = setInterval(load, 3000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [])
   const now = Date.now()
   const liveState = data ? effectiveState(data, now) : 'idle'
   const state = preview || liveState
@@ -895,6 +920,20 @@ function EmmaRail() {
   const name = ui.name || (data && data.display_name) || DEFAULT_UI.name
   const tagline = ui.tagline === undefined ? DEFAULT_UI.tagline : ui.tagline
   const action = (data && data.task) || ''
+
+  // Resolve media from the live look list. Returning null means "fall back to
+  // ui.media" (the legacy media_dir/media_map path). done/error borrow idle.
+  const mediaFor = st => {
+    const activeId = looks && looks.active
+    const set = activeId && Array.isArray(looks.sets) ? looks.sets.find(s => s.id === activeId) : null
+    if (!set) return null
+    const key = PREVIEW_STATES.includes(st) ? st : 'idle'
+    const entry = (set.states && set.states[key]) || {}
+    return {
+      video: entry.video ? `/api/plugins/hermes-status-rail/media/${set.id}/${key}?kind=video` : null,
+      poster: entry.poster ? `/api/plugins/hermes-status-rail/media/${set.id}/${key}?kind=poster` : null
+    }
+  }
 
   return jsxs('div', {
     style: {
@@ -955,7 +994,7 @@ function EmmaRail() {
       // Avatar
       jsx('div', {
         style: { position: 'relative', flex: '0 0 auto' },
-        children: jsx(Avatar, { ui, state, color, name, busy })
+        children: jsx(Avatar, { ui, state, color, name, busy, media: mediaFor(state) })
       }),
 
       // State row
