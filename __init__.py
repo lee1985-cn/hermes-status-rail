@@ -249,18 +249,28 @@ def _looks_index() -> dict:
 
 
 def _active_set():
-    """Which look to render. Auto-rotate (interval) beats the stored active."""
+    """Which look to render. Auto-rotate (interval) beats the stored active.
+
+    Looks the user excluded from rotation (`rotate_exclude`) are never picked by
+    the clock; an empty pool falls back to the stored active.
+    """
     data = _looks_index()
     sets = [s for s in (data.get("sets") or []) if isinstance(s, dict) and s.get("id")]
     if not sets:
         return None
-    rotate = data.get("rotate") if isinstance(data.get("rotate"), dict) else {}
-    if str(rotate.get("mode") or "") == "interval" and len(sets) > 1:
+    rotate = data.get("rotate")
+    if not isinstance(rotate, dict):
+        rotate = {}
+    excluded = {str(x) for x in (data.get("rotate_exclude") or []) if isinstance(x, str)}
+    pool = [s for s in sets if str(s.get("id")) not in excluded]
+    if str(rotate.get("mode") or "") == "interval" and pool:
+        if len(pool) == 1:
+            return pool[0]
         try:
             every = max(1, int(rotate.get("every_min") or 360))
         except Exception:
             every = 360
-        return sets[int(time.time() // (every * 60)) % len(sets)]
+        return pool[int(time.time() // (every * 60)) % len(pool)]
     active = data.get("active")
     for item in sets:
         if item.get("id") == active:

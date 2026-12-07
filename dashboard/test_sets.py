@@ -41,7 +41,9 @@ class SetsApiTests(unittest.TestCase):
             resp.json(),
             {
                 "active": None,
+                "selected": None,
                 "rotate": {"mode": "manual", "every_min": 360},
+                "pool": 0,
                 "sets": [],
             },
         )
@@ -55,7 +57,9 @@ class SetsApiTests(unittest.TestCase):
             resp.json(),
             {
                 "active": None,
+                "selected": None,
                 "rotate": {"mode": "manual", "every_min": 360},
+                "pool": 0,
                 "sets": [],
             },
         )
@@ -236,6 +240,50 @@ class SetsApiTests(unittest.TestCase):
         ok3 = self.client.put(f"{self.base}/sets/rotate", json={"mode": "manual"})
         self.assertEqual(ok3.status_code, 200)
         self.assertEqual(ok3.json(), {"mode": "manual", "every_min": 1})
+
+    def test_rotate_exclusion_pool(self) -> None:
+        ids = [self.client.post(f"{self.base}/sets", json={"name": f"L{i}"}).json()["id"] for i in range(3)]
+        self.client.put(f"{self.base}/sets/rotate", json={"mode": "interval", "every_min": 1})
+
+        listed = self.client.get(f"{self.base}/sets").json()
+        self.assertEqual(listed["pool"], 3)
+        self.assertTrue(all(s["rotate"] for s in listed["sets"]))
+
+        off = self.client.put(f"{self.base}/sets/{ids[0]}/rotate", json={"enabled": False})
+        self.assertEqual(off.status_code, 200)
+        self.assertEqual(off.json(), {"id": ids[0], "rotate": False, "pool": 2})
+
+        # Fixed clock: bucket 600//60 = 10, pool = [ids[1], ids[2]] -> pool[0].
+        with patch.object(plugin_api.time, "time", return_value=600.0):
+            listed = self.client.get(f"{self.base}/sets").json()
+            self.assertEqual(listed["active"], ids[1])
+            self.assertEqual(listed["pool"], 2)
+            excluded = next(s for s in listed["sets"] if s["id"] == ids[0])
+            self.assertFalse(excluded["rotate"])
+
+        # Excluding every look leaves the clock with nothing: fall back to the pick.
+        for sid in ids[1:]:
+            self.client.put(f"{self.base}/sets/{sid}/rotate", json={"enabled": False})
+        self.client.put(f"{self.base}/sets/active", json={"id": ids[2]})
+        listed = self.client.get(f"{self.base}/sets").json()
+        self.assertEqual(listed["pool"], 0)
+        self.assertEqual(listed["active"], ids[2])
+
+        # Re-including puts it back in the pool.
+        back = self.client.put(f"{self.base}/sets/{ids[1]}/rotate", json={"enabled": True})
+        self.assertEqual(back.json()["pool"], 1)
+
+        # Deleting a look drops it from the exclusion list.
+        self.client.delete(f"{self.base}/sets/{ids[0]}")
+        raw = json.loads((self.media_root / "index.json").read_text(encoding="utf-8"))
+        self.assertNotIn(ids[0], raw["rotate_exclude"])
+
+        self.assertEqual(
+            self.client.put(f"{self.base}/sets/{ids[1]}/rotate", json={"enabled": "no"}).status_code, 400
+        )
+        self.assertEqual(
+            self.client.put(f"{self.base}/sets/set-missing/rotate", json={"enabled": True}).status_code, 404
+        )
 
     def test_unknown_set_returns_404_and_existing_routes_intact(self) -> None:
         self.assertEqual(self.client.patch(f"{self.base}/sets/set-missing", json={"name": "x"}).status_code, 404)

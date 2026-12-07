@@ -67,6 +67,10 @@ const MESSAGES = {
     'sets.remove': 'Remove',
     'sets.rotate': 'Auto rotate',
     'sets.manual': 'Manual',
+    'sets.inRotation': 'In rotation',
+    'sets.excluded': 'Skipped',
+    'sets.pool': 'pool',
+    'sets.allExcluded': 'Every look is skipped — auto rotate has nothing to show.',
     'sets.every': 'Every',
     'sets.minutes': 'min',
     'sets.close': 'Close',
@@ -106,6 +110,10 @@ const MESSAGES = {
     'sets.remove': '删',
     'sets.rotate': '自动轮换',
     'sets.manual': '手动',
+    'sets.inRotation': '参与轮换',
+    'sets.excluded': '不轮换',
+    'sets.pool': '轮换池',
+    'sets.allExcluded': '全部不轮换，轮换没有可用形象。',
     'sets.every': '每',
     'sets.minutes': '分钟',
     'sets.close': '关闭',
@@ -387,6 +395,8 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
   const activeId = info ? info.active : null
   const rotate = (info && info.rotate) || { mode: 'manual', every_min: 360 }
   const active = sets.find(s => s.id === activeId) || sets[0] || null
+  // Looks the user excluded from the clock; auto rotate cycles this pool only.
+  const poolCount = sets.filter(s => s.rotate !== false).length
 
   const run = (key, fn) => {
     setBusy(key)
@@ -493,6 +503,7 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
     jsx('button', {
       type: 'button',
       onClick,
+      title: opts.title || undefined,
       disabled: Boolean(opts.disabled),
       style: {
         font: 'inherit',
@@ -665,7 +676,11 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                 }
               })
             : jsxs('div', {
-                style: { flex: '1 1 auto', minWidth: 0 },
+                style: {
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  opacity: set.rotate === false ? 0.55 : 1
+                },
                 children: [
                   jsx('div', {
                     style: {
@@ -689,6 +704,12 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                 setRenaming('')
               })
             : [
+                pill(set.rotate === false ? tr(lang, 'sets.excluded') : tr(lang, 'sets.inRotation'),
+                  () => run(`rot-${set.id}`, () =>
+                    rest(`/sets/${set.id}/rotate`, { method: 'PUT', body: { enabled: set.rotate === false } })
+                  ),
+                  set.rotate === false ? {} : { accent: COLORS.idle }
+                ),
                 set.id === activeId
                   ? null
                   : pill(tr(lang, 'sets.use'), () =>
@@ -747,6 +768,18 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                 }),
                 jsx('span', { children: tr(lang, 'sets.minutes') })
               ]
+            })
+          : null,
+        sets.length
+          ? jsx('span', {
+              style: { fontSize: 10.5, color: 'var(--ui-text-tertiary, #888)' },
+              children: `${tr(lang, 'sets.pool')} ${poolCount}/${sets.length}`
+            })
+          : null,
+        poolCount === 0
+          ? jsx('div', {
+              style: { flexBasis: '100%', fontSize: 10.5, color: '#e0a33a', lineHeight: 1.4 },
+              children: tr(lang, 'sets.allExcluded')
             })
           : null
       ]

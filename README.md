@@ -94,6 +94,10 @@ file editing, no absolute paths, nothing to place by hand.
 - **Auto rotate** cycles whole looks, not single clips: every N minutes (default 360) the rail moves
   to the next look. The slot is derived from the clock, so every device shows the same look at the
   same moment, and a refresh never jumps
+- **Skipping a look** — every row has a rotation pill: tap **In rotation** to take it out of the
+  cycle (**Skipped**), tap again to put it back. The panel shows the pool size (`pool 2/3`); a look
+  left out is never picked by the clock but can still be switched to by hand. All looks skipped =
+  rotation has nothing to show, and the rail falls back to the last pick
 - `media_dir` / `media_map` keep working as the fallback when no look exists, so existing setups
   are untouched
 

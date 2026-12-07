@@ -13,6 +13,7 @@ Mounted at /api/plugins/hermes-status-rail/:
   DELETE /sets/{set_id}          delete an avatar set and its media
   PUT /sets/active               switch active avatar set
   PUT /sets/rotate               update rotation mode and interval
+  PUT /sets/{set_id}/rotate      include/exclude one set from the rotation pool
   POST /sets/{set_id}/media/{state}    upload state video or poster
   DELETE /sets/{set_id}/media/{state}  delete state video or poster
   GET /media/{set_id}/{state}    serve state video or poster from a set
@@ -248,6 +249,7 @@ def _default_index() -> dict:
         "version": 1,
         "active": None,
         "rotate": {"mode": "manual", "every_min": 360},
+        "rotate_exclude": [],
         "sets": [],
     }
 
@@ -263,16 +265,29 @@ def _clamp_every_min(value: object, fallback: int = 360) -> int:
     return max(1, min(10080, parsed))
 
 
+def _rotation_pool(index: dict) -> list[dict]:
+    """Sets that take part in auto rotation (everything not excluded)."""
+    excluded = {sid for sid in (index.get("rotate_exclude") or []) if isinstance(sid, str)}
+    return [item for item in (index.get("sets") or []) if item.get("id") not in excluded]
+
+
 def _active_look() -> dict | None:
-    """Which look to render. Auto-rotate (interval) beats the stored active."""
+    """Which look to render. Auto-rotate (interval) beats the stored active.
+
+    Only the rotation pool takes turns: a look the user excluded is skipped and
+    never rendered by the clock. An empty pool falls back to the stored active.
+    """
     index = _load_index()
     sets = index.get("sets") or []
     if not sets:
         return None
     rotate = index.get("rotate") or {}
-    if rotate.get("mode") == "interval" and len(sets) > 1:
+    pool = _rotation_pool(index)
+    if rotate.get("mode") == "interval" and pool:
+        if len(pool) == 1:
+            return pool[0]
         every = _clamp_every_min(rotate.get("every_min"), 360)
-        return sets[int(time.time() // (every * 60)) % len(sets)]
+        return pool[int(time.time() // (every * 60)) % len(pool)]
     active = index.get("active")
     for item in sets:
         if item.get("id") == active:
@@ -315,10 +330,18 @@ def _load_index() -> dict:
     if not isinstance(active, str) or active not in seen_ids:
         active = None
 
+    raw_exclude = raw.get("rotate_exclude")
+    rotate_exclude: list[str] = []
+    if isinstance(raw_exclude, list):
+        for sid in raw_exclude:
+            if isinstance(sid, str) and sid in seen_ids and sid not in rotate_exclude:
+                rotate_exclude.append(sid)
+
     return {
         "version": 1,
         "active": active,
         "rotate": {"mode": mode, "every_min": every_min},
+        "rotate_exclude": rotate_exclude,
         "sets": sets,
     }
 
@@ -452,8 +475,14 @@ async def asset(rel_path: str):
 
 @router.get("/sets")
 async def list_sets():
-    """Return all avatar sets, their on-disk state media, and rotation settings."""
+    """Return all avatar sets, their on-disk state media, and rotation settings.
+
+    `active` is the look being rendered right now — the rotated one when auto
+    rotation is on — so the rail and the panel agree without extra polling.
+    `selected` is the stored pick that manual mode falls back to.
+    """
     index = _load_index()
+    excluded = set(index["rotate_exclude"])
     enriched = []
     for entry in index["sets"]:
         states, complete = _scan_set_states(entry["id"])
@@ -463,12 +492,16 @@ async def list_sets():
                 "name": entry["name"],
                 "created": entry["created"],
                 "complete": complete,
+                "rotate": entry["id"] not in excluded,
                 "states": states,
             }
         )
+    look = _active_look()
     return {
-        "active": index["active"],
+        "active": look["id"] if look else None,
+        "selected": index["active"],
         "rotate": index["rotate"],
+        "pool": len(_rotation_pool(index)),
         "sets": enriched,
     }
 
@@ -535,6 +568,21 @@ async def set_rotate(payload: dict | None = Body(default=None)):
     index["rotate"] = rotate
     _save_index(index)
     return rotate
+
+
+@router.put("/sets/{set_id:path}/rotate")
+async def set_set_rotate(set_id: str, payload: dict | None = Body(default=None)):
+    """Include or exclude one set in auto rotation (`{"enabled": false}` skips it)."""
+    _validate_set_id(set_id)
+    index = _load_index()
+    _find_set(index, set_id)
+    enabled = (payload or {}).get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="bad enabled")
+    rest = [sid for sid in index["rotate_exclude"] if sid != set_id]
+    index["rotate_exclude"] = rest if enabled else rest + [set_id]
+    _save_index(index)
+    return {"id": set_id, "rotate": enabled, "pool": len(_rotation_pool(index))}
 
 
 @router.patch("/sets/{set_id:path}")
@@ -622,6 +670,7 @@ async def delete_set(set_id: str):
     _find_set(index, set_id)
 
     index["sets"] = [item for item in index["sets"] if item["id"] != set_id]
+    index["rotate_exclude"] = [sid for sid in index["rotate_exclude"] if sid != set_id]
     if index["active"] == set_id:
         index["active"] = index["sets"][0]["id"] if index["sets"] else None
 
