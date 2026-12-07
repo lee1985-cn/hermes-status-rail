@@ -282,11 +282,16 @@ function Avatar({ ui, state, color, name, busy }) {
   const [videoFailed, setVideoFailed] = useState(false)
   const [posterFailed, setPosterFailed] = useState(false)
   const [videoOk, setVideoOk] = useState(true)
+  // Early requests can lose the auth race (the desktop ticket is not attached
+  // yet when the pane paints). Without a retry the first failure sticks until
+  // the state changes, which reads as "no video while idle".
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     setVideoFailed(false)
     setPosterFailed(false)
     setVideoOk(true)
+    setAttempt(0)
   }, [key])
 
   if (ui.avatar !== 'media') {
@@ -304,11 +309,15 @@ function Avatar({ ui, state, color, name, busy }) {
     pointerEvents: 'none'
   }
 
+  // Bump a cache-busting param on retry: a failed response can otherwise be
+  // replayed from cache and the retry would look like another failure.
+  const bust = u => (attempt ? u + (u.includes('?') ? '&' : '?') + 'r=' + attempt : u)
+
   if (media.video && !videoFailed) {
     return jsx('video', {
-      key: media.video,
-      src: asset(media.video),
-      poster: media.poster ? asset(media.poster) : undefined,
+      key: `${media.video}#${attempt}`,
+      src: bust(asset(media.video)),
+      poster: media.poster ? bust(asset(media.poster)) : undefined,
       autoPlay: true,
       muted: true,
       loop: true,
@@ -323,14 +332,17 @@ function Avatar({ ui, state, color, name, busy }) {
         const p = el.play && el.play()
         if (p && p.catch) p.catch(() => {})
       },
-      onError: () => setVideoFailed(true),
+      onError: () => {
+        if (attempt < 3) setTimeout(() => setAttempt(a => a + 1), 700 * (attempt + 1))
+        else setVideoFailed(true)
+      },
       style: mediaStyle
     })
   }
 
   if (media.poster && !posterFailed) {
     return jsx('img', {
-      src: asset(media.poster),
+      src: bust(asset(media.poster)),
       alt: '',
       onError: () => setPosterFailed(true),
       style: mediaStyle
