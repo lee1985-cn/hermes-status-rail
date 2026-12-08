@@ -19,8 +19,8 @@ Mounted at /api/plugins/hermes-status-rail/:
   GET /media/{set_id}/{state}    serve state video or poster from a set
 
 Settings come from plugin.yaml `config_schema` via config.yaml
-(`plugins.entries.hermes-status-rail.settings`), with defaults from config.defaults.json
-and environment overrides. No personal path is baked into the code.
+(`plugins.entries.hermes-status-rail.settings`), with defaults from config.defaults.json.
+No personal path is baked into the code.
 """
 from __future__ import annotations
 
@@ -40,6 +40,12 @@ router = APIRouter()
 
 PLUGIN_ID = "hermes-status-rail"
 _ROOT = Path(__file__).resolve().parents[1]
+
+try:  # resolved per call, so each profile keeps its own snapshot and media
+    from hermes_constants import get_hermes_home
+except Exception:  # pragma: no cover - older Hermes without hermes_constants
+    def get_hermes_home() -> Path:
+        return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
 
 _FALLBACK = {
     "display_name": "Hermes",
@@ -85,7 +91,7 @@ def _defaults() -> dict:
 
 
 def _settings() -> dict:
-    """Defaults ← config.yaml plugin settings ← env. Cached for a second."""
+    """Defaults ← config.yaml plugin settings. Cached for a second."""
     now = time.monotonic()
     cached = _cache.get("cfg")
     if cached is not None and now - float(_cache.get("at") or 0) < 1.0:
@@ -103,29 +109,15 @@ def _settings() -> dict:
                     cfg[key] = value
     except Exception:
         pass
-    for key, env in {
-        "display_name": "EMMA_RAIL_DISPLAY_NAME",
-        "language": "EMMA_RAIL_LANGUAGE",
-        "avatar": "EMMA_RAIL_AVATAR",
-        "media_dir": "EMMA_RAIL_ASSETS_DIR",
-        "state_file": "EMMA_RAIL_STATE_FILE",
-    }.items():
-        value = os.environ.get(env)
-        if value:
-            cfg[key] = value
     _cache.update(at=now, cfg=cfg)
     return cfg
 
 
 def _state_file() -> Path:
-    env = os.environ.get("EMMA_RAIL_STATE_FILE")
-    if env:
-        return Path(env)
     cfg = _settings().get("state_file")
     if isinstance(cfg, str) and cfg.strip():
         return Path(cfg).expanduser()
-    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-    return home / "plugin-data" / PLUGIN_ID / "state.json"
+    return get_hermes_home() / "plugin-data" / PLUGIN_ID / "state.json"
 
 
 def _assets_dir() -> Path:
@@ -212,9 +204,8 @@ def _ui(cfg: dict) -> dict:
 
 
 def _media_root() -> Path:
-    """Return the avatar-sets root directory under HERMES_HOME."""
-    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-    return home / "plugin-data" / PLUGIN_ID / "media"
+    """Return the avatar-sets root directory under the Hermes home."""
+    return get_hermes_home() / "plugin-data" / PLUGIN_ID / "media"
 
 
 def _safe_media_path(*parts: str) -> Path:

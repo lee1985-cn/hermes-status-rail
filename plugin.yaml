@@ -1,7 +1,7 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.4.4
+version: 0.4.5
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by

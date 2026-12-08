@@ -27,12 +27,18 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 PLUGIN_ID = "hermes-status-rail"
-TZ = timezone(timedelta(hours=8))
 MILESTONE_TOOLS = 8
+
+try:  # resolved per call, so each profile keeps its own snapshot and media
+    from hermes_constants import get_hermes_home
+except Exception:  # pragma: no cover - older Hermes without hermes_constants
+    def get_hermes_home() -> Path:
+        return Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+
 
 STATES = ("idle", "thinking", "working", "creating", "milestone", "done", "error")
 
@@ -154,9 +160,6 @@ def _resolve_language(cfg) -> str:
     value = str(cfg.get("language") or "auto").strip().lower()
     if value in ("zh", "en"):
         return value
-    env = str(os.environ.get("EMMA_RAIL_LANGUAGE") or "").strip().lower()
-    if env.startswith("zh") or env.startswith("en"):
-        return "zh" if env.startswith("zh") else "en"
     # auto: follow the app language Hermes itself is set to
     try:
         from hermes_cli.config import load_config_readonly
@@ -172,7 +175,7 @@ def _resolve_language(cfg) -> str:
 
 
 def _load_settings(ctx) -> dict:
-    """Package defaults ← plugin settings (config.yaml) ← environment."""
+    """Package defaults ← plugin settings (config.yaml)."""
     cfg = _read_defaults()
     if ctx is not None:
         for key in list(cfg):
@@ -182,29 +185,14 @@ def _load_settings(ctx) -> dict:
                 value = None
             if value is not None:
                 cfg[key] = value
-    env_map = {
-        "display_name": "EMMA_RAIL_DISPLAY_NAME",
-        "language": "EMMA_RAIL_LANGUAGE",
-        "avatar": "EMMA_RAIL_AVATAR",
-        "media_dir": "EMMA_RAIL_ASSETS_DIR",
-        "state_file": "EMMA_RAIL_STATE_FILE",
-    }
-    for key, env in env_map.items():
-        value = os.environ.get(env)
-        if value:
-            cfg[key] = value
     return cfg
 
 
 def _state_file() -> Path:
-    env = os.environ.get("EMMA_RAIL_STATE_FILE")
-    if env:
-        return Path(env)
     cfg = _CFG.get("state_file")
     if isinstance(cfg, str) and cfg.strip():
         return Path(cfg).expanduser()
-    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-    return home / "plugin-data" / PLUGIN_ID / "state.json"
+    return get_hermes_home() / "plugin-data" / PLUGIN_ID / "state.json"
 
 
 def _media_map() -> dict:
@@ -236,8 +224,7 @@ _LOOK_POSTER_EXT = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def _looks_dir() -> Path:
-    home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
-    return home / "plugin-data" / PLUGIN_ID / "media"
+    return get_hermes_home() / "plugin-data" / PLUGIN_ID / "media"
 
 
 def _looks_index() -> dict:
@@ -360,7 +347,7 @@ def _write(state, task, turn_tools=None, tasks=None, live=None, bg=False,
         else:
             tasks = list(tasks)
         hist = old.get("history") if isinstance(old.get("history"), list) else []
-        now_iso = datetime.now(TZ).isoformat(timespec="seconds")
+        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
 
         # Task-card change time: only bumped when the plan really changes.
         prev_tasks = old.get("tasks") if isinstance(old.get("tasks"), list) else []
@@ -387,7 +374,7 @@ def _write(state, task, turn_tools=None, tasks=None, live=None, bg=False,
         if drop_session_tasks and sid:
             by_sess.pop(sid, None)
 
-        cutoff = (datetime.now(TZ) - timedelta(days=3)).isoformat(timespec="seconds")
+        cutoff = (datetime.now().astimezone() - timedelta(days=3)).isoformat(timespec="seconds")
         keep = [(k, v) for k, v in by_sess.items() if str(v.get("ts") or "") >= cutoff]
         keep.sort(key=lambda kv: str(kv[1].get("ts") or ""), reverse=True)
         by_sess = dict(keep[:12])
@@ -612,7 +599,7 @@ def _on_session_end(session_id="", **kw):
     try:
         old = _load()
         try:
-            age = (datetime.now(TZ) - datetime.fromisoformat(str(old.get("updated", "")))).total_seconds()
+            age = (datetime.now().astimezone() - datetime.fromisoformat(str(old.get("updated", "")))).total_seconds()
         except Exception:
             age = 99999
         if age > 120:
