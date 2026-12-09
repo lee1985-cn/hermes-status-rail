@@ -246,6 +246,8 @@ function BuiltinAvatar({ color, name, busy }) {
     style: {
       position: 'relative',
       width: '100%',
+      maxWidth: 260,
+      margin: '0 auto',
       aspectRatio: '1 / 1',
       borderRadius: 12,
       overflow: 'hidden',
@@ -311,6 +313,8 @@ function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
 
   const mediaStyle = {
     width: '100%',
+    maxWidth: 260,
+    margin: '0 auto',
     aspectRatio: '1 / 1',
     objectFit: 'cover',
     borderRadius: 12,
@@ -984,6 +988,12 @@ function EmmaRail() {
       flexDirection: 'column',
       gap: 10,
       height: '100%',
+      // The pane can be dragged wide (or land in a shared side panel): keep the
+      // column at a readable width instead of letting every child stretch to
+      // the container. A 1065px-wide pane used to paint a 1065px avatar.
+      width: '100%',
+      maxWidth: 420,
+      margin: '0 auto',
       padding: 12,
       boxSizing: 'border-box',
       overflow: 'hidden',
@@ -1348,7 +1358,16 @@ export default {
         id: 'pane',
         area: 'panes',
         title: next,
-        data: { placement: 'right', dock: { pane: 'workspace', pos: 'right' }, width: '280px' },
+        // width + clamps, like the core sidebars declare: the rail is a narrow
+        // column by design, so a wide pane (a shared side panel, or a stored
+        // sash width) must not stretch it across half the window.
+        data: {
+          placement: 'right',
+          dock: { pane: 'workspace', pos: 'right' },
+          width: '280px',
+          minWidth: '220px',
+          maxWidth: '360px'
+        },
         render: () => jsx(EmmaRail, {})
       })
     }
