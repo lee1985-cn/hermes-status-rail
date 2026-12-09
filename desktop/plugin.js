@@ -224,6 +224,27 @@ function planVisible(plan, state, now, stateAge) {
 
 const mark = t => (t.done ? '✓' : t.s === 'cancelled' ? '✕' : t.s === 'in_progress' ? '●' : '○')
 
+/** Tab lead icon. The redesign's side panel draws a tab's hover ✕ over its
+ *  LEADING ICON — a pane that declares no `tabLead` gets the ✕ painted on top
+ *  of its label, which is how the rail's tab became a mis-click that closed
+ *  the plugin. A 13px ring matches the codicons the built-in tabs use. */
+function RailIcon() {
+  return jsxs('svg', {
+    width: 13,
+    height: 13,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round',
+    style: { display: 'block', flex: '0 0 auto' },
+    children: [
+      jsx('circle', { cx: 8, cy: 8, r: 5.4 }),
+      jsx('circle', { cx: 8, cy: 8, r: 1.9, fill: 'currentColor', stroke: 'none' })
+    ]
+  })
+}
+
 function Dot({ color, pulse }) {
   return jsx('span', {
     style: {
@@ -1366,7 +1387,10 @@ export default {
           dock: { pane: 'workspace', pos: 'right' },
           width: '280px',
           minWidth: '220px',
-          maxWidth: '360px'
+          maxWidth: '360px',
+          // The side panel's hover ✕ swaps over this icon; without it the ✕
+          // covers the label and closing the rail is one stray click away.
+          tabLead: () => jsx(RailIcon, {})
         },
         render: () => jsx(EmmaRail, {})
       })
