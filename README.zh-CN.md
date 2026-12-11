@@ -23,7 +23,10 @@ hermes://plugin/install?repo=lee1985-cn/hermes-status-rail&enable=1
 ## 安装
 
 ```bash
-# 命令行（等价于上面的链接）
+# 已上架官方插件目录，按名字装
+hermes plugins install hermes-status-rail --enable
+
+# 或从源码/自己的 fork 装（等价于上面的链接）
 hermes plugins install lee1985-cn/hermes-status-rail --enable
 ```
 

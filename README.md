@@ -34,6 +34,14 @@ avatar is drawn in code), so it carries nothing personal.
 
 ## Install
 
+Listed in the official Hermes plugin catalog — install by name:
+
+```bash
+hermes plugins install hermes-status-rail --enable
+```
+
+From source (or a fork) instead:
+
 ```bash
 hermes plugins install lee1985-cn/hermes-status-rail --enable
 # or click: hermes://plugin/install?repo=lee1985-cn/hermes-status-rail&enable=1
