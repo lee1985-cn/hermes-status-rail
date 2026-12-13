@@ -109,20 +109,28 @@ file editing, no absolute paths, nothing to place by hand.
 - `media_dir` / `media_map` keep working as the fallback when no look exists, so existing setups
   are untouched
 
-### Pending tasks (optional)
+### Pending tasks (a profile-local integration point)
 
-If the profile keeps a task ledger at `<hermes home>/memory/pending-tasks.md` (a plain markdown
-table of open items), the rail grows one more block: total count, how many are waiting on you, and
-the oldest item. Tapping it opens a full **Pending tasks** page (also reachable from the sidebar):
+This is **not a feature the plugin ships**. It is an integration point for a profile that already
+keeps its own task ledger — the rail renders whatever that profile's tooling maintains, and writes
+only through that tooling. A fresh install sees **nothing**: no block, no sidebar row, no page.
 
-- every open row with who it is blocked on, its state, how many days it has been open (⚠️ past 7)
-- **Done** / **Postpone** / **Detail** per row, **Undo** on closed rows, and a **New task** form
-- all mutations go through the profile's `scripts/todo_ledger.py` — the same write path the CLI and
-  any chat card use, so the ledger, the card and the page never disagree
+Requirements (both must exist, under the active `<hermes home>`):
 
-No ledger, no feature: the block hides itself and the page says so. Nothing is created for you.
-A profile that has the markdown but not `scripts/todo_ledger.py` gets a **read-only** page — rows
-and ages are shown, every action is disabled, and the reason is printed once at the top.
+| Path | What it is |
+|---|---|
+| `memory/pending-tasks.md` | a markdown table, one row per open item, 7 columns: `ID \| item \| raised \| blocked on \| state \| last checked \| next step`. Open rows start with `T<number>`; closed ones are `- ✅ MM-DD T12 …` lines further down |
+| `scripts/todo_ledger.py` | the write path. The plugin calls exactly two functions: `apply_action(tid, action)` with `action` in `done` / `postpone` / `undo` / `detail`, and `add(title, who=..., state=..., next_=...)` returning `{id, title}`. Anything else — card refreshes, notifications, rotation — belongs to that script, not to the plugin |
+
+Where both exist the plugin shows a summary block in the rail (total, one count per owner bucket,
+the oldest item) and a full **Pending tasks** page: rows grouped by who is blocking them, Done /
+Postpone / Detail per row, Undo on closed rows, a New-task form. Rows are bucketed by the
+"blocked on" cell (`主人` → waiting on you, `我` → mine, `上游` → upstream, `自动` → automatic,
+`条件` → conditional; anything else → other).
+
+If the markdown exists but the script does not, the page degrades to **read-only**: rows and ages are
+shown, every action is disabled, and the reason is printed once at the top. The plugin never creates
+the ledger, the script, or any directory for them.
 
 ## How it works
 

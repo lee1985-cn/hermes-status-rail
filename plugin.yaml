@@ -1,7 +1,7 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.5.1
+version: 0.6.0
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
@@ -10,8 +10,9 @@ description: >
   be served to the browser Webapp. Generic by default: no personal media, no
   personal paths — name, language and avatar are plugin settings. When the
   profile keeps a pending-task ledger (memory/pending-tasks.md), the rail also
-  shows a ledger summary block and a full "Pending tasks" page that closes,
-  postpones or undoes rows through that profile's one shared write path.
+  renders a summary block and a full "Pending tasks" page for that profile's
+  own ledger, writing only through its own scripts/todo_ledger.py. Without both
+  files nothing registers — no block, no page, no sidebar row.
 author: lee1985-cn
 requires_hermes: ">=0.23.0"
 provides_hooks:

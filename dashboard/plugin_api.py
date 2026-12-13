@@ -784,8 +784,13 @@ def _todos_snapshot() -> dict:
         "ok": True,
         "ledger": str(path),
         "exists": path.exists(),
-        # Writing needs this profile's shared write path; a profile that only has
-        # the markdown (or none at all) gets a read-only page, never a 500.
+        # The ledger is a profile-local integration point, not a feature this
+        # plugin ships: it only exists where the profile has its own write path
+        # (scripts/todo_ledger.py). No script → the UI never registers, so other
+        # installs see no ledger surface at all.
+        "available": (_scripts_dir() / "todo_ledger.py").exists(),
+        # Writing needs that same script; a profile that has the markdown but
+        # lost the script gets a read-only page, never a 500.
         "writable": (_scripts_dir() / "todo_ledger.py").exists(),
         "updated": "",
         "open": [],

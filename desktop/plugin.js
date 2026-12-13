@@ -1492,7 +1492,7 @@ function TodoSummary() {
   const [data] = useTodos(TODOS_POLL_MS)
   const ui = (railData && railData.ui) || DEFAULT_UI
   const lang = ui.language || detectLang()
-  if (!data || data.ok === false || data.exists === false) return null
+  if (!data || data.ok === false || data.exists === false || data.available === false) return null
   const s = data.summary || {}
   const total = Number(s.total || 0)
   const warn = Number(s.warn || 0)
@@ -2000,23 +2000,32 @@ export default {
       render: () => jsx(EmmaChip, {})
     })
 
-    // The pending-task ledger: a full page (the rail block navigates to it) plus
-    // its sidebar row, so the ledger is reachable without the rail open.
-    ctx.register({
-      id: 'todos-page',
-      area: ROUTES_AREA_NAME,
-      data: { path: TODOS_ROUTE },
-      render: () => jsx(TodoPage, {})
-    })
-    ctx.register({
-      id: 'todos-nav',
-      area: NAV_AREA_NAME,
-      data: {
-        path: TODOS_ROUTE,
-        label: tr(detectLang(), 'todo.title'),
-        codicon: 'checklist'
-      }
-    })
+    // The pending-task ledger is a profile-local integration point: it only
+    // exists where the profile ships its own write path (scripts/todo_ledger.py).
+    // Everywhere else nothing registers — no page, no sidebar row, no empty
+    // screen — so the plugin looks exactly like it did before the feature.
+    let todosOn = false
+    try {
+      const probe = await withTimeout(Promise.resolve(ctx.rest('/todos')), 2000)
+      todosOn = Boolean(probe && probe.available)
+    } catch (e) {}
+    if (todosOn) {
+      ctx.register({
+        id: 'todos-page',
+        area: ROUTES_AREA_NAME,
+        data: { path: TODOS_ROUTE },
+        render: () => jsx(TodoPage, {})
+      })
+      ctx.register({
+        id: 'todos-nav',
+        area: NAV_AREA_NAME,
+        data: {
+          path: TODOS_ROUTE,
+          label: tr(detectLang(), 'todo.title'),
+          codicon: 'checklist'
+        }
+      })
+    }
 
     // One data source: poll fallback + instant broadcast, shared by rail and chip.
     const apply = next => {
