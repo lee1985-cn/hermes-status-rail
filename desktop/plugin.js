@@ -2007,7 +2007,10 @@ export default {
     let todosOn = false
     try {
       const probe = await withTimeout(Promise.resolve(ctx.rest('/todos')), 2000)
-      todosOn = Boolean(probe && probe.available)
+      // `available` only exists from 0.6.0 on. An older backend (plugin updated
+      // but the gateway not restarted yet) must keep the page it already had,
+      // otherwise the entry vanishes on reload and only comes back on restart.
+      todosOn = Boolean(probe) && probe.available !== false
     } catch (e) {}
     if (todosOn) {
       ctx.register({
