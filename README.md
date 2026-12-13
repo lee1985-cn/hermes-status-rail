@@ -121,6 +121,8 @@ the oldest item. Tapping it opens a full **Pending tasks** page (also reachable 
   any chat card use, so the ledger, the card and the page never disagree
 
 No ledger, no feature: the block hides itself and the page says so. Nothing is created for you.
+A profile that has the markdown but not `scripts/todo_ledger.py` gets a **read-only** page — rows
+and ages are shown, every action is disabled, and the reason is printed once at the top.
 
 ## How it works
 

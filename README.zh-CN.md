@@ -101,6 +101,8 @@ videos/milestone.mp4 posters/milestone.jpg
   所以台账、卡片、页面三边不会打架
 
 没有台账就没有这个功能：栏里那块自己藏起来，页面直说「还没有台账」，插件不会替你建文件。
+有台账但没有 `scripts/todo_ledger.py` 的 profile 是**只读**的：行和天数照常显示，所有按钮禁用，
+页面顶部说明原因。
 
 ## 它是怎么工作的
 

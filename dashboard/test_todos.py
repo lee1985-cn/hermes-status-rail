@@ -182,6 +182,25 @@ class TodoApiTests(unittest.TestCase):
         resp = self.client.post(f"{BASE}/todos", json={"title": "   "})
         self.assertEqual(resp.status_code, 400)
 
+    def test_snapshot_reports_writable_when_the_write_path_exists(self) -> None:
+        body = self.client.get(f"{BASE}/todos").json()
+        self.assertTrue(body["writable"])
+
+    def test_read_only_profile_cannot_write(self) -> None:
+        # A profile with the markdown but no scripts/todo_ledger.py: the page may
+        # show rows, but every mutation must be refused instead of 500-ing.
+        shutil.rmtree(self.home / "scripts")
+        body = self.client.get(f"{BASE}/todos").json()
+        self.assertFalse(body["writable"])
+        self.assertEqual(body["summary"]["total"], 10)
+        before = self.ledger.read_text(encoding="utf-8")
+        for resp in (
+            self.client.post(f"{BASE}/todos/T02/action", json={"action": "done"}),
+            self.client.post(f"{BASE}/todos", json={"title": "x"}),
+        ):
+            self.assertEqual(resp.status_code, 409)
+        self.assertEqual(before, self.ledger.read_text(encoding="utf-8"))
+
     def test_unknown_id_reports_without_writing(self) -> None:
         before = self.ledger.read_text(encoding="utf-8")
         body = self.client.post(f"{BASE}/todos/T99/action", json={"action": "done"}).json()

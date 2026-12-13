@@ -106,7 +106,14 @@ const MESSAGES = {
     'todo.refresh': 'Refresh',
     'todo.failed': 'Action failed',
     'todo.allDone': 'Nothing open — the ledger is clear',
-    'todo.openPage': 'Open the list'
+    'todo.openPage': 'Open the list',
+    'todo.bucket.you': 'Waiting on you',
+    'todo.bucket.mine': 'Mine',
+    'todo.bucket.external': 'Upstream',
+    'todo.bucket.auto': 'Automatic',
+    'todo.bucket.cond': 'Conditional',
+    'todo.bucket.other': 'Other',
+    'todo.readOnly': 'Read-only: this profile has no scripts/todo_ledger.py, so the ledger can be read but not changed here.'
   },
   zh: {
     'pane.title': '助手',
@@ -177,7 +184,14 @@ const MESSAGES = {
     'todo.refresh': '刷新',
     'todo.failed': '操作失败',
     'todo.allDone': '没有未结项',
-    'todo.openPage': '打开清单'
+    'todo.openPage': '打开清单',
+    'todo.bucket.you': '等你拍板',
+    'todo.bucket.mine': '我',
+    'todo.bucket.external': '上游',
+    'todo.bucket.auto': '自动',
+    'todo.bucket.cond': '条件',
+    'todo.bucket.other': '其他',
+    'todo.readOnly': '只读：这个 profile 没有 scripts/todo_ledger.py，台账能看但在这儿改不了。'
   }
 }
 
@@ -1373,6 +1387,18 @@ function EmmaRail() {
 
 const TODOS_ROUTE = '/todos'
 const TODOS_POLL_MS = 10000
+// Who a row is blocked on decides both the section and the chip colour — the
+// ledger's own vocabulary (主人 / 我 / 上游 / 自动 / 条件), same as the chat card.
+const TODO_BUCKETS = ['you', 'mine', 'external', 'auto', 'cond', 'other']
+const TODO_BUCKET_COLOR = {
+  you: 'var(--ui-accent, #4a9eff)',
+  mine: '#3ddc84',
+  external: '#a06bff',
+  auto: '#8a8a8a',
+  cond: '#ffa33d',
+  other: '#8a8a8a'
+}
+const todoBucketColor = bucket => TODO_BUCKET_COLOR[bucket] || TODO_BUCKET_COLOR.other
 // Route / sidebar-nav area names, with literals for shells that predate the
 // SDK constants (a missing constant would otherwise register into `undefined`).
 const ROUTES_AREA_NAME = sdk.ROUTES_AREA || 'routes'
@@ -1516,13 +1542,16 @@ function TodoSummary() {
       }),
       jsxs('div', {
         style: { display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, ...muted },
-        children: [
-          jsx('span', { children: `${tr(lang, 'todo.waiting')} ${Number(s.you || 0)}` }),
-          jsx('span', { children: `${tr(lang, 'todo.mine')} ${Number(s.mine || 0)}` }),
-          Number(s.external || 0)
-            ? jsx('span', { children: `${tr(lang, 'todo.external')} ${Number(s.external || 0)}` })
-            : null
-        ]
+        children: TODO_BUCKETS.filter(bucket => Number(s[bucket] || 0) > 0).map(bucket =>
+          jsx(
+            'span',
+            {
+              style: bucket === 'you' ? { color: 'var(--ui-text-secondary, #bbb)' } : undefined,
+              children: `${tr(lang, `todo.bucket.${bucket}`)} ${Number(s[bucket] || 0)}`
+            },
+            bucket
+          )
+        )
       }),
       oldest
         ? jsx('div', {
@@ -1581,6 +1610,9 @@ function TodoPage() {
   // A profile without a ledger (or an older install that never had one) gets a
   // plain notice instead of an empty list plus a form that cannot be saved.
   const missing = Boolean(data && data.exists === false)
+  // A profile with the markdown but without scripts/todo_ledger.py: show the
+  // rows, disable every action, say why once at the top.
+  const readOnly = Boolean(data && data.writable === false)
 
   const addForm = !form ? null : jsxs('div', {
     style: { ...todoCard, gap: 6 },
@@ -1657,6 +1689,20 @@ function TodoPage() {
                 children: item.id
               }),
               jsx('span', {
+                style: {
+                  flex: '0 0 auto',
+                  fontSize: 10,
+                  lineHeight: '15px',
+                  padding: '0 7px',
+                  borderRadius: 999,
+                  whiteSpace: 'nowrap',
+                  color: todoBucketColor(item.bucket),
+                  border: `1px solid ${todoBucketColor(item.bucket)}66`,
+                  background: `${todoBucketColor(item.bucket)}14`
+                },
+                children: item.who
+              }),
+              jsx('span', {
                 style: { flex: '1 1 auto', lineHeight: '18px' },
                 children: item.title
               }),
@@ -1679,7 +1725,6 @@ function TodoPage() {
           jsxs('div', {
             style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11, ...muted },
             children: [
-              jsx('span', { children: `${tr(lang, 'todo.blocked')} ${item.who}` }),
               jsx('span', { children: item.state }),
               jsx('span', { children: `${tr(lang, 'todo.raised')} ${item.raised}${days}` }),
               jsx('span', { children: `${tr(lang, 'todo.checked')} ${item.checked}` })
@@ -1703,14 +1748,14 @@ function TodoPage() {
               jsx('button', {
                 type: 'button',
                 onClick: () => act(item.id, 'done'),
-                disabled: busy === `${item.id}:done`,
+                disabled: readOnly || busy === `${item.id}:done`,
                 style: todoBtn('primary'),
                 children: tr(lang, 'todo.done')
               }),
               jsx('button', {
                 type: 'button',
                 onClick: () => act(item.id, 'postpone'),
-                disabled: busy === `${item.id}:postpone`,
+                disabled: readOnly || busy === `${item.id}:postpone`,
                 style: todoBtn(),
                 children: tr(lang, 'todo.postpone')
               }),
@@ -1747,7 +1792,7 @@ function TodoPage() {
               jsx('button', {
                 type: 'button',
                 onClick: () => act(entry.id, 'undo'),
-                disabled: busy === `${entry.id}:undo`,
+                disabled: readOnly || busy === `${entry.id}:undo`,
                 style: todoBtn(),
                 children: tr(lang, 'todo.undo')
               })
@@ -1785,7 +1830,7 @@ function TodoPage() {
             : null,
           jsxs('div', {
             style: { marginLeft: 'auto', display: 'flex', gap: 6 },
-            children: missing
+            children: missing || readOnly
               ? []
               : [
                   jsx('button', {
@@ -1804,14 +1849,52 @@ function TodoPage() {
             children: `${tr(lang, 'todo.failed')}: ${error}`
           })
         : null,
+      readOnly
+        ? jsx('div', { style: { fontSize: 11.5, color: '#ffa33d' }, children: tr(lang, 'todo.readOnly') })
+        : null,
       flash ? jsx('div', { style: { fontSize: 11.5, color: '#3ddc84' }, children: flash }) : null,
       form ? addForm : null,
       missing
         ? jsx('div', { style: { fontSize: 12, ...muted }, children: tr(lang, 'todo.none') })
         : rows.length
           ? jsxs('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: 6 },
-              children: rows.map(rowView)
+              style: { display: 'flex', flexDirection: 'column', gap: 10 },
+              children: TODO_BUCKETS.map(bucket => {
+                const items = rows.filter(item => (item.bucket || 'other') === bucket)
+                if (!items.length) return null
+                const color = todoBucketColor(bucket)
+                return jsxs(
+                  'div',
+                  {
+                    style: { display: 'flex', flexDirection: 'column', gap: 6 },
+                    children: [
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', gap: 6 },
+                        children: [
+                          jsx('span', {
+                            style: {
+                              width: 7,
+                              height: 7,
+                              borderRadius: 999,
+                              flex: '0 0 auto',
+                              background: color
+                            }
+                          }),
+                          jsx('span', {
+                            style: { fontWeight: 600, fontSize: 12, color },
+                            children: tr(lang, `todo.bucket.${bucket}`)
+                          }),
+                          jsx('span', {
+                            style: { fontSize: 11, ...muted },
+                            children: String(items.length)
+                          })
+                        ]
+                      })
+                    ].concat(items.map(rowView))
+                  },
+                  bucket
+                )
+              })
             })
           : jsx('div', { style: { fontSize: 12, ...muted }, children: tr(lang, 'todo.allDone') }),
       closed.length ? closedSection : null

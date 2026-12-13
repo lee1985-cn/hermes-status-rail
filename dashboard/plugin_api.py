@@ -784,6 +784,9 @@ def _todos_snapshot() -> dict:
         "ok": True,
         "ledger": str(path),
         "exists": path.exists(),
+        # Writing needs this profile's shared write path; a profile that only has
+        # the markdown (or none at all) gets a read-only page, never a 500.
+        "writable": (_scripts_dir() / "todo_ledger.py").exists(),
         "updated": "",
         "open": [],
         "closed": [],
@@ -866,6 +869,11 @@ async def todo_action(tid: str, payload: dict | None = Body(default=None)):
         raise HTTPException(status_code=400, detail=f"action must be one of {_TODO_ACTIONS}")
     if not _TID_RE.match(tid or ""):
         raise HTTPException(status_code=400, detail="bad task id")
+    if not (_scripts_dir() / "todo_ledger.py").exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"read-only: {_scripts_dir() / 'todo_ledger.py'} not found",
+        )
     mod = _ledger_module()
     try:
         # Writes touch disk under flock and may PATCH the Feishu card: keep it
@@ -888,6 +896,11 @@ async def todo_add(payload: dict | None = Body(default=None)):
     who = str(data.get("who") or "主人").strip() or "主人"
     state = str(data.get("state") or "新提出").strip() or "新提出"
     next_ = str(data.get("next") or "").strip()
+    if not (_scripts_dir() / "todo_ledger.py").exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"read-only: {_scripts_dir() / 'todo_ledger.py'} not found",
+        )
     mod = _ledger_module()
     try:
         added = await asyncio.to_thread(
