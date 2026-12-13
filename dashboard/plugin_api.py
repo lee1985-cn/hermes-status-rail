@@ -17,6 +17,9 @@ Mounted at /api/plugins/hermes-status-rail/:
   POST /sets/{set_id}/media/{state}    upload state video or poster
   DELETE /sets/{set_id}/media/{state}  delete state video or poster
   GET /media/{set_id}/{state}    serve state video or poster from a set
+  GET /todos                     pending-task ledger: rows + summary (read-only)
+  POST /todos/{tid}/action       done / postpone / undo / detail — via todo_ledger
+  POST /todos                    add a ledger row — via todo_ledger
 
 Settings come from plugin.yaml `config_schema` via config.yaml
 (`plugins.entries.hermes-status-rail.settings`), with defaults from config.defaults.json.
@@ -24,13 +27,14 @@ No personal path is baked into the code.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import secrets
 import shutil
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
@@ -686,3 +690,211 @@ async def get_set_media(set_id: str, state: str, kind: str = Query(default="vide
         media_type=media_type,
         headers={"Cache-Control": "public, max-age=60"},
     )
+
+
+# ---------------------------------------------------------------- todos
+#
+# The pending-task ledger (`<hermes home>/memory/pending-tasks.md`) is the single
+# source of truth; `~/.hermes/scripts/todo_ledger.py` is the single write path
+# (it serialises with flock, bumps T-numbers, keeps the undo stack and refreshes
+# the live Feishu card). This module only reads the markdown for display and
+# calls todo_ledger for every mutation, so the rail, the Feishu card and the CLI
+# can never drift apart.
+
+_TODO_ROW = re.compile(r"^\|\s*(T\d+)\s*\|(.*)\|\s*$")
+_TODO_CLOSED = re.compile(r"^- ✅ (\d\d-\d\d) (T\d+) (.*)$")
+_TID_RE = re.compile(r"^T\d{2,}$")
+_TODO_ACTIONS = ("done", "postpone", "undo", "detail")
+_TODO_WARN_DAYS = 7
+_TODO_CLOSED_LIMIT = 8
+
+
+def _ledger_path() -> Path:
+    return get_hermes_home() / "memory" / "pending-tasks.md"
+
+
+def _scripts_dir() -> Path:
+    return get_hermes_home() / "scripts"
+
+
+def _ledger_module():
+    """Import (fresh) the shared write path, pinned to this profile's home."""
+    import importlib
+    import sys
+
+    scripts = str(_scripts_dir())
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import todo_ledger
+
+    # todo_ledger resolves BASE from ~/.hermes at import time; a profile with its
+    # own home must not write into the default profile's ledger.
+    home = get_hermes_home() / "memory"
+    base = str(home)
+    if os.path.abspath(todo_ledger.BASE) != os.path.abspath(base):
+        todo_ledger = importlib.reload(todo_ledger)
+        todo_ledger.BASE = base
+        todo_ledger.LEDGER = str(home / "pending-tasks.md")
+        todo_ledger.UNDO = str(home / ".todo-undo.json")
+        todo_ledger.STATE = str(home / ".todo-card-state.json")
+        todo_ledger.QUEUE = str(home / ".todo-notify-queue.json")
+        todo_ledger.LOCK = str(home / ".todo-ledger.lock")
+    return todo_ledger
+
+
+def _cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _raised_days(value: str, now: datetime) -> float | None:
+    """Days since a `MM-DD` 提出 cell. Year is inferred: never in the future."""
+    try:
+        month, day = (int(part) for part in str(value).strip()[:5].split("-"))
+        guess = datetime(now.year, month, day)
+    except Exception:
+        return None
+    if guess - now > timedelta(days=1):
+        try:
+            guess = datetime(now.year - 1, month, day)
+        except Exception:
+            return None
+    return max(0.0, (now - guess).total_seconds() / 86400)
+
+
+def _todo_bucket(who: str) -> str:
+    who = str(who or "")
+    if "主人" in who or "等你" in who:
+        return "you"
+    if "上游" in who or "外部" in who:
+        return "external"
+    if "自动" in who or "cron" in who.lower():
+        return "auto"
+    if "条件" in who:
+        return "cond"
+    if "我" in who:
+        return "mine"
+    return "other"
+
+
+def _todos_snapshot() -> dict:
+    """Parse the ledger into rows + a summary the rail can paint in one line."""
+    path = _ledger_path()
+    now = datetime.now()
+    out = {
+        "ok": True,
+        "ledger": str(path),
+        "exists": path.exists(),
+        "updated": "",
+        "open": [],
+        "closed": [],
+        "summary": {
+            "total": 0,
+            "you": 0,
+            "mine": 0,
+            "external": 0,
+            "auto": 0,
+            "cond": 0,
+            "other": 0,
+            "warn": 0,
+            "oldest": None,
+        },
+    }
+    if not path.exists():
+        return out
+    try:
+        out["updated"] = datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
+        text = path.read_text(encoding="utf-8")
+    except Exception as exc:
+        out.update(ok=False, error=f"{type(exc).__name__}: {exc}")
+        return out
+
+    for line in text.splitlines():
+        row = _TODO_ROW.match(line)
+        if row:
+            cells = _cells(line)
+            if len(cells) < 5 or cells[0] == "ID":
+                continue
+            cells += ["—"] * (7 - len(cells))
+            days = _raised_days(cells[2], now)
+            bucket = _todo_bucket(cells[3])
+            out["open"].append(
+                {
+                    "id": cells[0],
+                    "title": cells[1],
+                    "raised": cells[2],
+                    "who": cells[3],
+                    "state": cells[4],
+                    "checked": cells[5],
+                    "next": cells[6],
+                    "bucket": bucket,
+                    "days": None if days is None else round(days, 1),
+                    "warn": bool(days is not None and days >= _TODO_WARN_DAYS),
+                }
+            )
+            continue
+        closed = _TODO_CLOSED.match(line)
+        if closed:
+            out["closed"].append(
+                {"date": closed.group(1), "id": closed.group(2), "title": closed.group(3)}
+            )
+
+    out["closed"] = out["closed"][:_TODO_CLOSED_LIMIT]
+    summary = out["summary"]
+    summary["total"] = len(out["open"])
+    for item in out["open"]:
+        summary[item["bucket"]] = summary.get(item["bucket"], 0) + 1
+        if item["warn"]:
+            summary["warn"] += 1
+    aged = [item for item in out["open"] if item["days"] is not None]
+    if aged:
+        oldest = max(aged, key=lambda item: item["days"])
+        summary["oldest"] = {"id": oldest["id"], "days": oldest["days"], "title": oldest["title"]}
+    return out
+
+
+@router.get("/todos")
+async def list_todos():
+    """The ledger as rows + summary. Read-only; safe to poll."""
+    return await asyncio.to_thread(_todos_snapshot)
+
+
+@router.post("/todos/{tid}/action")
+async def todo_action(tid: str, payload: dict | None = Body(default=None)):
+    """Apply one ledger action (done / postpone / undo / detail)."""
+    action = str((payload or {}).get("action") or "").strip()
+    if action not in _TODO_ACTIONS:
+        raise HTTPException(status_code=400, detail=f"action must be one of {_TODO_ACTIONS}")
+    if not _TID_RE.match(tid or ""):
+        raise HTTPException(status_code=400, detail="bad task id")
+    mod = _ledger_module()
+    try:
+        # Writes touch disk under flock and may PATCH the Feishu card: keep it
+        # off the event loop.
+        message = await asyncio.to_thread(mod.apply_action, tid, action)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ledger write failed: {exc}")
+    body = await asyncio.to_thread(_todos_snapshot)
+    body.update(ok=True, message=message, tid=tid, action=action)
+    return body
+
+
+@router.post("/todos", status_code=201)
+async def todo_add(payload: dict | None = Body(default=None)):
+    """Add a ledger row through the shared write path."""
+    data = payload or {}
+    title = " ".join(str(data.get("title") or "").split())
+    if not title:
+        raise HTTPException(status_code=400, detail="title required")
+    who = str(data.get("who") or "主人").strip() or "主人"
+    state = str(data.get("state") or "新提出").strip() or "新提出"
+    next_ = str(data.get("next") or "").strip()
+    mod = _ledger_module()
+    try:
+        added = await asyncio.to_thread(
+            lambda: mod.add(title, who=who, state=state, next_=next_)
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"ledger write failed: {exc}")
+    body = await asyncio.to_thread(_todos_snapshot)
+    body.update(ok=True, message=f"➕ {added.get('id')} {added.get('title')}", added=added)
+    return body

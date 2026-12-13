@@ -78,7 +78,35 @@ const MESSAGES = {
     'sets.uploading': 'Uploading…',
     'sets.files': 'States',
     'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone). The cover is the clip’s first frame — tap a thumbnail to change one.',
-    'sets.needBackend': 'Backend unavailable — update the plugin.'
+    'sets.needBackend': 'Backend unavailable — update the plugin.',
+    'todo.title': 'Pending tasks',
+    'todo.pageTitle': 'Pending tasks',
+    'todo.waiting': 'yours',
+    'todo.mine': 'mine',
+    'todo.external': 'upstream',
+    'todo.oldest': 'oldest',
+    'todo.days': days => `${days}d`,
+    'todo.none': 'No ledger yet',
+    'todo.updated': when => `updated ${when}`,
+    'todo.new': 'New task',
+    'todo.addTitle': 'What needs doing?',
+    'todo.who': 'Blocked on',
+    'todo.next': 'Next step',
+    'todo.save': 'Add',
+    'todo.cancel': 'Cancel',
+    'todo.done': 'Done',
+    'todo.postpone': 'Postpone',
+    'todo.detail': 'Detail',
+    'todo.undo': 'Undo',
+    'todo.closed': 'Closed',
+    'todo.blocked': 'Blocked on',
+    'todo.raised': 'Raised',
+    'todo.checked': 'Checked',
+    'todo.warn': 'over 7 days',
+    'todo.refresh': 'Refresh',
+    'todo.failed': 'Action failed',
+    'todo.allDone': 'Nothing open — the ledger is clear',
+    'todo.openPage': 'Open the list'
   },
   zh: {
     'pane.title': '助手',
@@ -121,7 +149,35 @@ const MESSAGES = {
     'sets.uploading': '上传中…',
     'sets.files': '五个状态',
     'sets.hint': '一套 = 五个状态视频。封面自动取视频首帧，点缩略图可以手动换。',
-    'sets.needBackend': '后端没就绪，先更新插件。'
+    'sets.needBackend': '后端没就绪，先更新插件。',
+    'todo.title': '待办台账',
+    'todo.pageTitle': '待办台账',
+    'todo.waiting': '等你拍板',
+    'todo.mine': '我',
+    'todo.external': '上游',
+    'todo.oldest': '最老',
+    'todo.days': days => `${days} 天`,
+    'todo.none': '还没有台账',
+    'todo.updated': when => `台账更新于 ${when}`,
+    'todo.new': '新建待办',
+    'todo.addTitle': '要做什么？',
+    'todo.who': '卡在谁',
+    'todo.next': '下一步',
+    'todo.save': '加进台账',
+    'todo.cancel': '取消',
+    'todo.done': '完成',
+    'todo.postpone': '推迟',
+    'todo.detail': '详情',
+    'todo.undo': '撤销',
+    'todo.closed': '已结案',
+    'todo.blocked': '卡在',
+    'todo.raised': '提出',
+    'todo.checked': '最后核对',
+    'todo.warn': '超 7 天',
+    'todo.refresh': '刷新',
+    'todo.failed': '操作失败',
+    'todo.allDone': '没有未结项',
+    'todo.openPage': '打开清单'
   }
 }
 
@@ -1257,6 +1313,8 @@ function EmmaRail() {
         ]
       }),
 
+      jsx(TodoSummary, {}),
+
       // Recent actions
       jsxs('div', {
         style: { flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: 3 },
@@ -1302,6 +1360,461 @@ function EmmaRail() {
           if (typeof PULL === 'function') PULL()
         }
       })
+    ]
+  })
+}
+
+// ---------------------------------------------------------------- todos
+//
+// The pending-task ledger lives in `<hermes home>/memory/pending-tasks.md`.
+// Reads go through GET /todos; every mutation goes through the backend, which
+// calls the one shared write path (todo_ledger.py) — so the rail, the Feishu
+// card and the CLI can never drift apart. No ledger is ever edited here.
+
+const TODOS_ROUTE = '/todos'
+const TODOS_POLL_MS = 10000
+// Route / sidebar-nav area names, with literals for shells that predate the
+// SDK constants (a missing constant would otherwise register into `undefined`).
+const ROUTES_AREA_NAME = sdk.ROUTES_AREA || 'routes'
+const NAV_AREA_NAME = sdk.SIDEBAR_NAV_AREA || 'sidebar.nav'
+
+const openTodos = () => {
+  try {
+    if (host && typeof host.navigate === 'function') host.navigate(TODOS_ROUTE)
+  } catch (e) {}
+}
+
+const todoBtn = kind => ({
+  font: 'inherit',
+  fontSize: 11,
+  lineHeight: '16px',
+  padding: '2px 9px',
+  borderRadius: 999,
+  cursor: 'pointer',
+  color: kind === 'primary' ? 'var(--ui-accent, #4a9eff)' : 'inherit',
+  border:
+    kind === 'primary'
+      ? '1px solid var(--ui-accent, #4a9eff)'
+      : '1px solid var(--ui-border, rgba(127,127,127,.3))',
+  background: 'transparent'
+})
+
+const todoInput = extra => ({
+  font: 'inherit',
+  fontSize: 12,
+  padding: '4px 8px',
+  borderRadius: 8,
+  color: 'inherit',
+  border: '1px solid var(--ui-border, rgba(127,127,127,.3))',
+  background: 'transparent',
+  minWidth: 0,
+  ...extra
+})
+
+const todoCard = {
+  border: '1px solid var(--ui-border, rgba(127,127,127,.22))',
+  borderRadius: 10,
+  padding: '8px 10px',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 5
+}
+
+const muted = { color: 'var(--ui-text-tertiary, #888)' }
+
+/** Ledger snapshot: polled (cheap markdown read), never a socket dependency. */
+function useTodos(interval) {
+  const [data, setData] = useState(null)
+  const [error, setError] = useState('')
+  const reload = () =>
+    rest('/todos')
+      .then(d => {
+        setData(d)
+        setError('')
+        return d
+      })
+      .catch(e => {
+        setError(String((e && e.message) || e || 'error'))
+        return null
+      })
+  useEffect(() => {
+    let alive = true
+    const tick = () => {
+      rest('/todos')
+        .then(d => {
+          if (!alive) return
+          setData(d)
+          setError('')
+        })
+        .catch(e => {
+          if (alive) setError(String((e && e.message) || e || 'error'))
+        })
+    }
+    tick()
+    const timer = setInterval(tick, interval)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [interval])
+  return [data, error, reload, setData]
+}
+
+/** Pane block: the ledger in three lines, one tap from the full list. */
+function TodoSummary() {
+  const railData = useValue($rail)
+  const [data] = useTodos(TODOS_POLL_MS)
+  const ui = (railData && railData.ui) || DEFAULT_UI
+  const lang = ui.language || detectLang()
+  if (!data || data.ok === false || data.exists === false) return null
+  const s = data.summary || {}
+  const total = Number(s.total || 0)
+  const warn = Number(s.warn || 0)
+  const oldest = s.oldest
+  const accent = warn ? '#ffa33d' : 'var(--ui-accent, #4a9eff)'
+  return jsxs('button', {
+    type: 'button',
+    onClick: openTodos,
+    title: tr(lang, 'todo.openPage'),
+    style: {
+      flex: '0 0 auto',
+      textAlign: 'left',
+      font: 'inherit',
+      cursor: 'pointer',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 4,
+      padding: '8px 10px',
+      borderRadius: 10,
+      color: 'inherit',
+      border: '1px solid var(--ui-border, rgba(127,127,127,0.25))',
+      background: 'transparent'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 6 },
+        children: [
+          jsx('span', { style: { fontWeight: 600 }, children: tr(lang, 'todo.title') }),
+          warn
+            ? jsx('span', {
+                style: {
+                  fontSize: 10,
+                  lineHeight: '14px',
+                  padding: '0 6px',
+                  borderRadius: 999,
+                  color: '#ffa33d',
+                  border: '1px solid #ffa33d55'
+                },
+                children: `⚠️ ${warn}`
+              })
+            : null,
+          jsx('span', {
+            style: { marginLeft: 'auto', fontWeight: 600, fontSize: 14, color: accent },
+            children: String(total)
+          })
+        ]
+      }),
+      jsxs('div', {
+        style: { display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, ...muted },
+        children: [
+          jsx('span', { children: `${tr(lang, 'todo.waiting')} ${Number(s.you || 0)}` }),
+          jsx('span', { children: `${tr(lang, 'todo.mine')} ${Number(s.mine || 0)}` }),
+          Number(s.external || 0)
+            ? jsx('span', { children: `${tr(lang, 'todo.external')} ${Number(s.external || 0)}` })
+            : null
+        ]
+      }),
+      oldest
+        ? jsx('div', {
+            style: { fontSize: 11, color: warn ? '#ffa33d' : 'var(--ui-text-tertiary, #888)' },
+            children: `${tr(lang, 'todo.oldest')} ${oldest.id} · ${tr(lang, 'todo.days', Math.round(Number(oldest.days || 0)))}`
+          })
+        : null
+    ]
+  })
+}
+
+/** Full page: the whole ledger, with the actions the Feishu card already has. */
+function TodoPage() {
+  const railData = useValue($rail)
+  const [data, error, , setData] = useTodos(8000)
+  const [busy, setBusy] = useState('')
+  const [flash, setFlash] = useState('')
+  const [openId, setOpenId] = useState('')
+  const [form, setForm] = useState(null)
+  const ui = (railData && railData.ui) || DEFAULT_UI
+  const lang = ui.language || detectLang()
+
+  const act = (id, action) => {
+    if (!id) return
+    setBusy(`${id}:${action}`)
+    rest(`/todos/${id}/action`, { method: 'POST', body: { action } })
+      .then(d => {
+        setData(d)
+        setFlash(d.message || '')
+        if (action === 'detail') setOpenId(id)
+        else if (action === 'done' || action === 'undo') setOpenId('')
+      })
+      .catch(e => setFlash(`${tr(lang, 'todo.failed')}: ${(e && e.message) || e}`))
+      .then(() => setBusy(''))
+  }
+
+  const submit = () => {
+    if (!form || !String(form.title || '').trim()) return
+    setBusy('add')
+    rest('/todos', {
+      method: 'POST',
+      body: { title: form.title, who: form.who || '主人', next: form.next || '' }
+    })
+      .then(d => {
+        setData(d)
+        setFlash(d.message || '')
+        setForm(null)
+      })
+      .catch(e => setFlash(`${tr(lang, 'todo.failed')}: ${(e && e.message) || e}`))
+      .then(() => setBusy(''))
+  }
+
+  const s = (data && data.summary) || {}
+  const rows = data && Array.isArray(data.open) ? data.open : []
+  const closed = data && Array.isArray(data.closed) ? data.closed : []
+  // A profile without a ledger (or an older install that never had one) gets a
+  // plain notice instead of an empty list plus a form that cannot be saved.
+  const missing = Boolean(data && data.exists === false)
+
+  const addForm = !form ? null : jsxs('div', {
+    style: { ...todoCard, gap: 6 },
+    children: [
+      jsx('div', { style: { fontWeight: 600, fontSize: 12 }, children: tr(lang, 'todo.addTitle') }),
+      jsx('input', {
+        value: form.title,
+        placeholder: tr(lang, 'todo.addTitle'),
+        autoFocus: true,
+        onChange: e => setForm({ ...form, title: e.target.value }),
+        onKeyDown: e => {
+          if (e.key === 'Enter') submit()
+          if (e.key === 'Escape') setForm(null)
+        },
+        style: todoInput({ width: '100%', boxSizing: 'border-box' })
+      }),
+      jsxs('div', {
+        style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+        children: [
+          jsx('span', { style: { fontSize: 11, ...muted }, children: tr(lang, 'todo.who') }),
+          jsx('select', {
+            value: form.who,
+            onChange: e => setForm({ ...form, who: e.target.value }),
+            style: todoInput({}),
+            children: ['主人', '我', '上游', '自动', '条件'].map(w =>
+              jsx('option', { value: w, children: w }, w)
+            )
+          }),
+          jsx('input', {
+            value: form.next,
+            placeholder: tr(lang, 'todo.next'),
+            onChange: e => setForm({ ...form, next: e.target.value }),
+            style: todoInput({ flex: '1 1 160px' })
+          }),
+          jsx('button', {
+            type: 'button',
+            onClick: submit,
+            disabled: busy === 'add' || !String(form.title || '').trim(),
+            style: todoBtn('primary'),
+            children: tr(lang, 'todo.save')
+          }),
+          jsx('button', {
+            type: 'button',
+            onClick: () => setForm(null),
+            style: todoBtn(),
+            children: tr(lang, 'todo.cancel')
+          })
+        ]
+      })
+    ]
+  })
+
+  const rowView = item => {
+    const expanded = openId === item.id
+    const days =
+      item.days === null || item.days === undefined
+        ? ''
+        : ` · ${tr(lang, 'todo.days', Math.round(Number(item.days)))}`
+    return jsxs(
+      'div',
+      {
+        style: todoCard,
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', gap: 8, alignItems: 'flex-start' },
+            children: [
+              jsx('span', {
+                style: {
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  fontSize: 11,
+                  paddingTop: 2,
+                  ...muted
+                },
+                children: item.id
+              }),
+              jsx('span', {
+                style: { flex: '1 1 auto', lineHeight: '18px' },
+                children: item.title
+              }),
+              item.warn
+                ? jsx('span', {
+                    style: {
+                      fontSize: 10,
+                      lineHeight: '14px',
+                      padding: '0 6px',
+                      borderRadius: 999,
+                      color: '#ffa33d',
+                      border: '1px solid #ffa33d55',
+                      whiteSpace: 'nowrap'
+                    },
+                    children: `⚠️ ${tr(lang, 'todo.warn')}`
+                  })
+                : null
+            ]
+          }),
+          jsxs('div', {
+            style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11, ...muted },
+            children: [
+              jsx('span', { children: `${tr(lang, 'todo.blocked')} ${item.who}` }),
+              jsx('span', { children: item.state }),
+              jsx('span', { children: `${tr(lang, 'todo.raised')} ${item.raised}${days}` }),
+              jsx('span', { children: `${tr(lang, 'todo.checked')} ${item.checked}` })
+            ]
+          }),
+          expanded
+            ? jsx('div', {
+                style: {
+                  fontSize: 11.5,
+                  lineHeight: '17px',
+                  color: 'var(--ui-text-secondary, #bbb)',
+                  borderTop: '1px solid var(--ui-border, rgba(127,127,127,.2))',
+                  paddingTop: 5
+                },
+                children: `${tr(lang, 'todo.next')}：${item.next}`
+              })
+            : null,
+          jsxs('div', {
+            style: { display: 'flex', gap: 6, flexWrap: 'wrap' },
+            children: [
+              jsx('button', {
+                type: 'button',
+                onClick: () => act(item.id, 'done'),
+                disabled: busy === `${item.id}:done`,
+                style: todoBtn('primary'),
+                children: tr(lang, 'todo.done')
+              }),
+              jsx('button', {
+                type: 'button',
+                onClick: () => act(item.id, 'postpone'),
+                disabled: busy === `${item.id}:postpone`,
+                style: todoBtn(),
+                children: tr(lang, 'todo.postpone')
+              }),
+              jsx('button', {
+                type: 'button',
+                onClick: () => setOpenId(expanded ? '' : item.id),
+                style: todoBtn(),
+                children: tr(lang, 'todo.detail')
+              })
+            ]
+          })
+        ]
+      },
+      item.id
+    )
+  }
+
+  const closedSection = jsxs('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 },
+    children: [
+      jsx('div', {
+        style: { fontWeight: 600, fontSize: 12, ...muted },
+        children: tr(lang, 'todo.closed')
+      })
+    ].concat(
+      closed.map(entry =>
+        jsxs(
+          'div',
+          {
+            style: { display: 'flex', gap: 8, alignItems: 'center', fontSize: 11.5, ...muted },
+            children: [
+              jsx('span', { style: { flex: '0 0 auto' }, children: entry.date }),
+              jsx('span', { style: { flex: '1 1 auto' }, children: `${entry.id} ${entry.title}` }),
+              jsx('button', {
+                type: 'button',
+                onClick: () => act(entry.id, 'undo'),
+                disabled: busy === `${entry.id}:undo`,
+                style: todoBtn(),
+                children: tr(lang, 'todo.undo')
+              })
+            ]
+          },
+          `closed-${entry.id}`
+        )
+      )
+    )
+  })
+
+  return jsxs('div', {
+    style: {
+      padding: '18px 22px',
+      boxSizing: 'border-box',
+      height: '100%',
+      overflowY: 'auto',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 10,
+      color: 'var(--ui-text-primary, inherit)',
+      fontSize: 13
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' },
+        children: [
+          jsx('div', { style: { fontWeight: 600, fontSize: 15 }, children: tr(lang, 'todo.pageTitle') }),
+          jsx('span', { style: { fontSize: 11.5, ...muted }, children: String(Number(s.total || 0)) }),
+          data && data.updated
+            ? jsx('span', {
+                style: { fontSize: 11, ...muted },
+                children: tr(lang, 'todo.updated', hhmmss(data.updated).slice(0, 5))
+              })
+            : null,
+          jsxs('div', {
+            style: { marginLeft: 'auto', display: 'flex', gap: 6 },
+            children: missing
+              ? []
+              : [
+                  jsx('button', {
+                    type: 'button',
+                    onClick: () => setForm(form ? null : { title: '', who: '主人', next: '' }),
+                    style: todoBtn('primary'),
+                    children: tr(lang, 'todo.new')
+                  })
+                ]
+          })
+        ]
+      }),
+      error
+        ? jsx('div', {
+            style: { fontSize: 11.5, color: '#ffa33d' },
+            children: `${tr(lang, 'todo.failed')}: ${error}`
+          })
+        : null,
+      flash ? jsx('div', { style: { fontSize: 11.5, color: '#3ddc84' }, children: flash }) : null,
+      form ? addForm : null,
+      missing
+        ? jsx('div', { style: { fontSize: 12, ...muted }, children: tr(lang, 'todo.none') })
+        : rows.length
+          ? jsxs('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: 6 },
+              children: rows.map(rowView)
+            })
+          : jsx('div', { style: { fontSize: 12, ...muted }, children: tr(lang, 'todo.allDone') }),
+      closed.length ? closedSection : null
     ]
   })
 }
@@ -1402,6 +1915,24 @@ export default {
       area: 'statusBar.right',
       order: 90,
       render: () => jsx(EmmaChip, {})
+    })
+
+    // The pending-task ledger: a full page (the rail block navigates to it) plus
+    // its sidebar row, so the ledger is reachable without the rail open.
+    ctx.register({
+      id: 'todos-page',
+      area: ROUTES_AREA_NAME,
+      data: { path: TODOS_ROUTE },
+      render: () => jsx(TodoPage, {})
+    })
+    ctx.register({
+      id: 'todos-nav',
+      area: NAV_AREA_NAME,
+      data: {
+        path: TODOS_ROUTE,
+        label: tr(detectLang(), 'todo.title'),
+        codicon: 'checklist'
+      }
     })
 
     // One data source: poll fallback + instant broadcast, shared by rail and chip.

@@ -109,6 +109,19 @@ file editing, no absolute paths, nothing to place by hand.
 - `media_dir` / `media_map` keep working as the fallback when no look exists, so existing setups
   are untouched
 
+### Pending tasks (optional)
+
+If the profile keeps a task ledger at `<hermes home>/memory/pending-tasks.md` (a plain markdown
+table of open items), the rail grows one more block: total count, how many are waiting on you, and
+the oldest item. Tapping it opens a full **Pending tasks** page (also reachable from the sidebar):
+
+- every open row with who it is blocked on, its state, how many days it has been open (⚠️ past 7)
+- **Done** / **Postpone** / **Detail** per row, **Undo** on closed rows, and a **New task** form
+- all mutations go through the profile's `scripts/todo_ledger.py` — the same write path the CLI and
+  any chat card use, so the ledger, the card and the page never disagree
+
+No ledger, no feature: the block hides itself and the page says so. Nothing is created for you.
+
 ## How it works
 
 The package has three parts, each loaded by a different process — you never touch them unless you are
@@ -117,8 +130,8 @@ hacking on the plugin:
 | Part | File | Runs in | Does |
 |---|---|---|---|
 | Agent side | `__init__.py` | the Hermes gateway (Python) | listens to lifecycle hooks and writes one JSON snapshot |
-| UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, history |
-| API side | `dashboard/plugin_api.py` | the gateway's web server | serves `/state`, `/config` and the avatar media to the UI |
+| UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, ledger block, history — plus the Pending tasks page |
+| API side | `dashboard/plugin_api.py` | the gateway's web server | serves `/state`, `/config`, the avatar media and the optional `/todos` ledger routes to the UI |
 
 They meet at a JSON file plus a small HTTP API — the UI cannot read the disk or see hooks, and the agent
 cannot draw, so the snapshot is the bridge. After changing `plugin_api.py` restart the gateway (its routes
