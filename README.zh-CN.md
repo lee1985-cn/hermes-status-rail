@@ -159,7 +159,20 @@ hermes plugins validate ~/.hermes/plugins/hermes-status-rail   # manifest / 钩�
 hermes plugins doctor hermes-status-rail                       # 运行期加载与注册
 ```
 
-前端可以离线验证：把 `desktop/plugin.js` 的三个 import（`@hermes/plugin-sdk`、`react`、`react/jsx-runtime`）
+### 测试
+
+```bash
+python3 -m unittest test_hooks                              # agent 半：钩子、快照、设置
+cd dashboard && python3 -m unittest test_sets test_todos    # HTTP 接口：形象套、待办台账
+```
+
+`test_hooks.py` 跑在临时 `HERMES_HOME` 上（模块的 `get_hermes_home` 被替换），不会碰到真实状态文件。
+它钉的是「无辜重构也会悄悄搞坏」的那些点：`plugin.yaml` 声明的四个钩子必须就是实际注册的四个；
+每个回调即使内部炸了也必须返回 `None`（`pre_tool_call` 是策略钩子，抛异常等于拦掉工具）；快照必须
+带齐面板要读的每个键；任务计划的抓取、合并、清空要和卡片的预期一致。`dashboard/` 下的套件需要
+`fastapi`（网关的 venv 里有）。
+
+前端同样可以离线验证：把 `desktop/plugin.js` 的三个 import（`@hermes/plugin-sdk`、`react`、`react/jsx-runtime`）
 改写到本地 stub，用纯文本 renderer 递归展开组件树，就能断言文案、计数、头像回落与任务卡的显示规则，
 不需要登录面板、也不需要网关。
 

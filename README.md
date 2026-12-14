@@ -184,7 +184,21 @@ hermes plugins validate ~/.hermes/plugins/hermes-status-rail   # manifest / hook
 hermes plugins doctor hermes-status-rail                       # runtime load and registrations
 ```
 
-The UI part is verifiable offline: rewrite its three imports (`@hermes/plugin-sdk`, `react`,
+### Tests
+
+```bash
+python3 -m unittest test_hooks                              # agent half: hooks, snapshot, settings
+cd dashboard && python3 -m unittest test_sets test_todos    # HTTP API: avatar sets, pending-task ledger
+```
+
+`test_hooks.py` runs against a throwaway `HERMES_HOME` (the module's `get_hermes_home` is patched), so it
+never touches the real state file. It pins what an innocent refactor breaks silently: the four hooks the
+manifest declares must be the four that get registered, every callback must return `None` even when its
+internals explode (`pre_tool_call` is a policy hook — a raising callback blocks the tool), the snapshot
+keeps every key the pane reads, and a plan is captured, merged and dropped the way the card expects.
+The `dashboard/` suites need `fastapi` (the gateway venv has it).
+
+The UI part is verifiable offline too: rewrite its three imports (`@hermes/plugin-sdk`, `react`,
 `react/jsx-runtime`) to local stubs and walk the component tree with a text renderer — that is enough to
 assert copy, counts, avatar fallbacks and the task-card visibility rules without a login or a gateway.
 
