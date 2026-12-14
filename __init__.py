@@ -485,8 +485,12 @@ def _plan_items(todos):
 
 
 def _merge_plan(old, new):
-    by_id = {x.get("id"): i for i, x in enumerate(old) if x.get("id")}
-    merged = list(old)
+    # The "turn" row is this turn's request placeholder, not a plan item: once a
+    # real plan is merged in, the placeholder must be gone, not sit in front of
+    # it as a permanent in-progress step (it read "继续干 · 0/3" forever).
+    base = [x for x in old if x.get("id") != "turn"]
+    by_id = {x.get("id"): i for i, x in enumerate(base) if x.get("id")}
+    merged = list(base)
     for item in new:
         idx = by_id.get(item.get("id")) if item.get("id") else None
         if idx is None:

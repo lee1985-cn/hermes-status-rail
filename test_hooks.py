@@ -386,6 +386,26 @@ class PreToolCallTests(RailTestCase):
         self.assertEqual([t["id"] for t in tasks], ["1", "2", "3"])
         self.assertEqual(self.state()["task"], "任务清单：3/3 步")
 
+    def test_a_real_plan_replaces_the_request_placeholder(self) -> None:
+        # Turn 1 builds a plan, turn 2 starts from its request line, then the
+        # agent updates the same card with merge=True. The request line must not
+        # survive as a permanent "in progress" step.
+        first = [{"id": "1", "content": "摸底", "status": "completed"},
+                 {"id": "2", "content": "写测试", "status": "pending"}]
+        agent._on_pre_llm_call(session_id="s1", user_message="大活", is_first_turn=True)
+        agent._on_pre_tool_call(tool_name="todo_list", args={"todos": first}, session_id="s1")
+        agent._on_post_llm_call(session_id="s1")
+
+        agent._on_pre_llm_call(session_id="s1", user_message="继续干", is_first_turn=True)
+        self.assertEqual([t["id"] for t in self.state()["tasks"]], ["turn"])
+
+        agent._on_pre_tool_call(tool_name="todo_list", session_id="s1", args={
+            "todos": [{"id": "1", "content": "摸底", "status": "completed"},
+                      {"id": "2", "content": "写测试", "status": "completed"}],
+            "merge": True})
+        self.assertEqual([t["id"] for t in self.state()["tasks"]], ["1", "2"])
+        self.assertEqual(self.state()["task"], "任务清单：2/2 步")
+
     def test_junk_arguments_never_raise(self) -> None:
         for args in (None, "not a dict", [], {"todos": "nope"}, {"todos": [None, {}, {"content": ""}]}):
             self.assertIsNone(agent._on_pre_tool_call(tool_name="todo_list", args=args, session_id="s1"))
