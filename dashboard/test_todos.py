@@ -44,8 +44,8 @@ verified_at: 2026-12-11
 
 ## 已结案（仅留一行供追溯，不再列入盘点）
 
-- ✅ 12-11 T12 轮换胶囊目视确认（点击结案）
 - ✅ 12-12 T17 改后端地址（艾玛结案）
+- ✅ 12-11 T12 轮换胶囊目视确认（点击结案）
 """
 
 
@@ -110,7 +110,8 @@ class TodoApiTests(unittest.TestCase):
         # 7 天预警：fixture 里最老的是 T05（12-08），在这个时钟下不报警，
         # 但 oldest 必须指向它。
         self.assertEqual(summary["oldest"]["id"], "T05")
-        self.assertEqual([item["id"] for item in body["closed"]], ["T12", "T17"])
+        self.assertEqual([item["id"] for item in body["closed"]], ["T17", "T12"])
+        self.assertEqual(body["closed_total"], 2)
 
     def test_missing_ledger_returns_empty_not_error(self) -> None:
         self.ledger.unlink()
@@ -133,6 +134,32 @@ class TodoApiTests(unittest.TestCase):
         text = self.ledger.read_text(encoding="utf-8")
         self.assertIn("T14 上游渠道分节缺失", text)
         self.assertIn("- ✅", text)
+        # The archived row must be visible at once, at the top of 已结案: appending
+        # it to the tail of the section pushed it past the display limit, so a
+        # click on 结案归档 made the row disappear instead of showing it closed
+        # (主人 12-14 点了两条，已结案里没有).
+        self.assertEqual(body["closed"][0]["id"], "T14")
+        self.assertEqual(body["closed_total"], 3)
+
+    def test_closed_list_keeps_the_newest_and_reports_the_total(self) -> None:
+        """Cap is a display limit on the newest N, never on the oldest N."""
+        text = self.ledger.read_text(encoding="utf-8")
+        # Old closes sit below the newest ones — exactly the tail the cap used to
+        # keep, which is how a fresh close fell off the page.
+        extra = "".join(f"- ✅ 12-10 T4{i} 旧结案 {i}\n" for i in range(12))
+        self.ledger.write_text(
+            text.replace(
+                "- ✅ 12-11 T12 轮换胶囊目视确认（点击结案）",
+                "- ✅ 12-11 T12 轮换胶囊目视确认（点击结案）\n" + extra.rstrip("\n"),
+            ),
+            encoding="utf-8",
+        )
+        body = self.client.get(f"{BASE}/todos").json()
+        self.assertEqual(body["closed_total"], 14)
+        self.assertEqual(len(body["closed"]), plugin_api._TODO_CLOSED_LIMIT)
+        # Newest entries (top of the section) survive the cap.
+        self.assertEqual(body["closed"][0]["id"], "T17")
+        self.assertEqual(body["closed"][1]["id"], "T12")
 
     def test_postpone_marks_checked_cell(self) -> None:
         body = self.client.post(f"{BASE}/todos/T07/action", json={"action": "postpone"}).json()

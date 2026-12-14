@@ -809,6 +809,7 @@ def _todos_snapshot() -> dict:
         "updated": "",
         "open": [],
         "closed": [],
+        "closed_total": 0,
         "summary": {
             "total": 0,
             "you": 0,
@@ -861,6 +862,11 @@ def _todos_snapshot() -> dict:
                 {"date": closed.group(1), "id": closed.group(2), "title": closed.group(3)}
             )
 
+    # Newest first: todo_ledger._append_closed inserts each close under the
+    # heading, so the head of the section is the most recent. Keep the list short
+    # for the rail but report the real count — truncating the tail silently hid a
+    # fresh close (主人 12-14 点了两条结案，列表里看不到).
+    out["closed_total"] = len(out["closed"])
     out["closed"] = out["closed"][:_TODO_CLOSED_LIMIT]
     summary = out["summary"]
     summary["total"] = len(out["open"])
