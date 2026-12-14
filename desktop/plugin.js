@@ -108,8 +108,8 @@ const MESSAGES = {
     'todo.failed': 'Action failed',
     'todo.allDone': 'Nothing open — the ledger is clear',
     'todo.openPage': 'Open the list',
-    'todo.bucket.you': 'Waiting on you',
-    'todo.bucket.mine': 'Mine',
+    'todo.bucket.you': 'Owner',
+    'todo.bucket.mine': name => name || 'Assistant',
     'todo.bucket.external': 'Upstream',
     'todo.bucket.auto': 'Automatic',
     'todo.bucket.cond': 'Conditional',
@@ -188,8 +188,8 @@ const MESSAGES = {
     'todo.failed': '操作失败',
     'todo.allDone': '没有未结项',
     'todo.openPage': '打开清单',
-    'todo.bucket.you': '等你拍板',
-    'todo.bucket.mine': '我',
+    'todo.bucket.you': '主人',
+    'todo.bucket.mine': name => name || '艾玛',
     'todo.bucket.external': '上游',
     'todo.bucket.auto': '自动',
     'todo.bucket.cond': '条件',
@@ -1415,6 +1415,11 @@ const todoBucketColor = bucket => TODO_BUCKET_COLOR[bucket] || TODO_BUCKET_COLOR
 const TODO_DECIDED_RE = /[✅☑✔]|已拍板|已结案|已完成/
 const todoBucketOf = item =>
   TODO_DECIDED_RE.test(String((item && item.state) || '')) ? 'decided' : (item && item.bucket) || 'other'
+// The ledger's own vocabulary says 「我」; the UI should say who that is.
+const whoLabel = (who, name) => {
+  const raw = String((who && who.who) || who || '')
+  return raw === '我' ? String(name || '') || raw : raw
+}
 const todoCounts = rows =>
   (rows || []).reduce((acc, item) => {
     const bucket = todoBucketOf(item)
@@ -1515,6 +1520,7 @@ function TodoSummary() {
   const ui = (railData && railData.ui) || DEFAULT_UI
   const lang = ui.language || detectLang()
   if (!data || data.ok === false || data.exists === false || data.available === false) return null
+  const agentName = ui.name || DEFAULT_UI.name
   const s = data.summary || {}
   // Count from the rows themselves: a backend that predates this plugin build
   // still buckets by 「卡在谁」, and its summary would claim settled rows are waiting.
@@ -1573,7 +1579,7 @@ function TodoSummary() {
             'span',
             {
               style: bucket === 'you' ? { color: 'var(--ui-text-secondary, #bbb)' } : undefined,
-              children: `${tr(lang, `todo.bucket.${bucket}`)} ${Number(counts[bucket] || 0)}`
+              children: `${tr(lang, `todo.bucket.${bucket}`, agentName)} ${Number(counts[bucket] || 0)}`
             },
             bucket
           )
@@ -1599,6 +1605,7 @@ function TodoPage() {
   const [form, setForm] = useState(null)
   const ui = (railData && railData.ui) || DEFAULT_UI
   const lang = ui.language || detectLang()
+  const agentName = ui.name || DEFAULT_UI.name
 
   const act = (id, action) => {
     if (!id) return
@@ -1727,7 +1734,7 @@ function TodoPage() {
                   border: `1px solid ${todoBucketColor(bucket)}66`,
                   background: `${todoBucketColor(bucket)}14`
                 },
-                children: item.who
+                children: whoLabel(item.who, agentName)
               }),
               jsx('span', {
                 style: { flex: '1 1 auto', lineHeight: '18px' },
@@ -1923,7 +1930,7 @@ function TodoPage() {
                           }),
                           jsx('span', {
                             style: { fontWeight: 600, fontSize: 12, color },
-                            children: tr(lang, `todo.bucket.${bucket}`)
+                            children: tr(lang, `todo.bucket.${bucket}`, agentName)
                           }),
                           jsx('span', {
                             style: { fontSize: 11, ...muted },

@@ -125,8 +125,9 @@ Requirements (both must exist, under the active `<hermes home>`):
 Where both exist the plugin shows a summary block in the rail (total, one count per owner bucket,
 the oldest item) and a full **Pending tasks** page: rows grouped by who is blocking them, Done /
 Postpone / Detail per row, Undo on closed rows, a New-task form. Rows are bucketed by the
-"blocked on" cell (`主人` → waiting on you, `我` → mine, `上游` → upstream, `自动` → automatic,
-`条件` → conditional; anything else → other).
+"blocked on" cell and the sections keep the ledger's own words: **主人 / 艾玛 / 上游 / 自动 / 条件**
+(anything else → other), with **已拍板** last. The `我` bucket is labelled with the plugin's display
+name (`display_name`, default `Hermes`), so renaming the assistant renames that section too.
 
 **Settled rows never count as waiting on you.** A state cell carrying `✅` / `已拍板` / `已结案`
 (e.g. `✅已拍板：不换`) means you already ruled and the row is kept only as a record. Those rows go to
