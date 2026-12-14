@@ -703,7 +703,13 @@ async def get_set_media(set_id: str, state: str, kind: str = Query(default="vide
 
 _TODO_ROW = re.compile(r"^\|\s*(T\d+)\s*\|(.*)\|\s*$")
 _TODO_CLOSED = re.compile(r"^- ✅ (\d\d-\d\d) (T\d+) (.*)$")
+# 状态里带 ✅ / 已拍板 / 已结案 的行 = 主人已经表过态。它们还留在台账里当决策记录，
+# 但**不该**再算「等你拍板」，也不该继续挂「完成 / 推迟」——那会把一条休眠决策
+# 变成一次新动作。分档只看「卡在谁」时，卡片就会出现「等你拍板 4 条」而四条全写着
+# 「已拍板」的自相矛盾（主人 12-14 当场指出）。
+_TODO_DECIDED = re.compile(r"[✅☑✔]|已拍板|已结案|已完成")
 _TID_RE = re.compile(r"^T\d{2,}$")
+
 _TODO_ACTIONS = ("done", "postpone", "undo", "detail")
 _TODO_WARN_DAYS = 7
 _TODO_CLOSED_LIMIT = 8
@@ -761,8 +767,16 @@ def _raised_days(value: str, now: datetime) -> float | None:
     return max(0.0, (now - guess).total_seconds() / 86400)
 
 
-def _todo_bucket(who: str) -> str:
+def _todo_decided(state: str) -> bool:
+    return bool(_TODO_DECIDED.search(str(state or "")))
+
+
+def _todo_bucket(who: str, state: str = "") -> str:
+    if _todo_decided(state):
+        # Owner already ruled (不换 / 搁置 / 放着 / 不动): dormant, not pending.
+        return "decided"
     who = str(who or "")
+
     if "主人" in who or "等你" in who:
         return "you"
     if "上游" in who or "外部" in who:
@@ -803,6 +817,7 @@ def _todos_snapshot() -> dict:
             "auto": 0,
             "cond": 0,
             "other": 0,
+            "decided": 0,
             "warn": 0,
             "oldest": None,
         },
@@ -824,7 +839,7 @@ def _todos_snapshot() -> dict:
                 continue
             cells += ["—"] * (7 - len(cells))
             days = _raised_days(cells[2], now)
-            bucket = _todo_bucket(cells[3])
+            bucket = _todo_bucket(cells[3], cells[4])
             out["open"].append(
                 {
                     "id": cells[0],

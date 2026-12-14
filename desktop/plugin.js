@@ -95,6 +95,7 @@ const MESSAGES = {
     'todo.save': 'Add',
     'todo.cancel': 'Cancel',
     'todo.done': 'Done',
+    'todo.archive': 'Close out',
     'todo.postpone': 'Postpone',
     'todo.detail': 'Detail',
     'todo.undo': 'Undo',
@@ -113,6 +114,7 @@ const MESSAGES = {
     'todo.bucket.auto': 'Automatic',
     'todo.bucket.cond': 'Conditional',
     'todo.bucket.other': 'Other',
+    'todo.bucket.decided': 'Decided',
     'todo.readOnly': 'Read-only: this profile has no scripts/todo_ledger.py, so the ledger can be read but not changed here.'
   },
   zh: {
@@ -173,6 +175,7 @@ const MESSAGES = {
     'todo.save': '加进台账',
     'todo.cancel': '取消',
     'todo.done': '完成',
+    'todo.archive': '结案归档',
     'todo.postpone': '推迟',
     'todo.detail': '详情',
     'todo.undo': '撤销',
@@ -191,6 +194,7 @@ const MESSAGES = {
     'todo.bucket.auto': '自动',
     'todo.bucket.cond': '条件',
     'todo.bucket.other': '其他',
+    'todo.bucket.decided': '已拍板',
     'todo.readOnly': '只读：这个 profile 没有 scripts/todo_ledger.py，台账能看但在这儿改不了。'
   }
 }
@@ -1389,16 +1393,34 @@ const TODOS_ROUTE = '/todos'
 const TODOS_POLL_MS = 10000
 // Who a row is blocked on decides both the section and the chip colour — the
 // ledger's own vocabulary (主人 / 我 / 上游 / 自动 / 条件), same as the chat card.
-const TODO_BUCKETS = ['you', 'mine', 'external', 'auto', 'cond', 'other']
+// `decided` sits last on purpose: those rows are the owner's settled calls
+// (不换 / 搁置 / 放着) kept as a record — dormant, not pending. Bucketing purely by
+// who a row is blocked on put them under 「等你拍板」 with live buttons, so the
+// section header counted 4 while every row read 「已拍板」.
+const TODO_BUCKETS = ['you', 'mine', 'external', 'auto', 'cond', 'other', 'decided']
 const TODO_BUCKET_COLOR = {
   you: 'var(--ui-accent, #4a9eff)',
   mine: '#3ddc84',
   external: '#a06bff',
   auto: '#8a8a8a',
   cond: '#ffa33d',
-  other: '#8a8a8a'
+  other: '#8a8a8a',
+  decided: '#6f9f83'
 }
 const todoBucketColor = bucket => TODO_BUCKET_COLOR[bucket] || TODO_BUCKET_COLOR.other
+// The same rule the backend applies, repeated here on purpose: a gateway that
+// has not been restarted since the plugin update still buckets by 「卡在谁」 and
+// would paint settled rows under 「等你拍板」. Deriving it from the row itself keeps
+// the page honest with either backend version.
+const TODO_DECIDED_RE = /[✅☑✔]|已拍板|已结案|已完成/
+const todoBucketOf = item =>
+  TODO_DECIDED_RE.test(String((item && item.state) || '')) ? 'decided' : (item && item.bucket) || 'other'
+const todoCounts = rows =>
+  (rows || []).reduce((acc, item) => {
+    const bucket = todoBucketOf(item)
+    acc[bucket] = (acc[bucket] || 0) + 1
+    return acc
+  }, {})
 // Route / sidebar-nav area names, with literals for shells that predate the
 // SDK constants (a missing constant would otherwise register into `undefined`).
 const ROUTES_AREA_NAME = sdk.ROUTES_AREA || 'routes'
@@ -1494,7 +1516,11 @@ function TodoSummary() {
   const lang = ui.language || detectLang()
   if (!data || data.ok === false || data.exists === false || data.available === false) return null
   const s = data.summary || {}
-  const total = Number(s.total || 0)
+  // Count from the rows themselves: a backend that predates this plugin build
+  // still buckets by 「卡在谁」, and its summary would claim settled rows are waiting.
+  const rows = Array.isArray(data.open) ? data.open : null
+  const counts = rows ? todoCounts(rows) : s
+  const total = rows ? rows.length : Number(s.total || 0)
   const warn = Number(s.warn || 0)
   const oldest = s.oldest
   const accent = warn ? '#ffa33d' : 'var(--ui-accent, #4a9eff)'
@@ -1542,12 +1568,12 @@ function TodoSummary() {
       }),
       jsxs('div', {
         style: { display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11, ...muted },
-        children: TODO_BUCKETS.filter(bucket => Number(s[bucket] || 0) > 0).map(bucket =>
+        children: TODO_BUCKETS.filter(bucket => Number(counts[bucket] || 0) > 0).map(bucket =>
           jsx(
             'span',
             {
               style: bucket === 'you' ? { color: 'var(--ui-text-secondary, #bbb)' } : undefined,
-              children: `${tr(lang, `todo.bucket.${bucket}`)} ${Number(s[bucket] || 0)}`
+              children: `${tr(lang, `todo.bucket.${bucket}`)} ${Number(counts[bucket] || 0)}`
             },
             bucket
           )
@@ -1667,6 +1693,7 @@ function TodoPage() {
 
   const rowView = item => {
     const expanded = openId === item.id
+    const bucket = todoBucketOf(item)
     const days =
       item.days === null || item.days === undefined
         ? ''
@@ -1696,9 +1723,9 @@ function TodoPage() {
                   padding: '0 7px',
                   borderRadius: 999,
                   whiteSpace: 'nowrap',
-                  color: todoBucketColor(item.bucket),
-                  border: `1px solid ${todoBucketColor(item.bucket)}66`,
-                  background: `${todoBucketColor(item.bucket)}14`
+                  color: todoBucketColor(bucket),
+                  border: `1px solid ${todoBucketColor(bucket)}66`,
+                  background: `${todoBucketColor(bucket)}14`
                 },
                 children: item.who
               }),
@@ -1744,28 +1771,42 @@ function TodoPage() {
             : null,
           jsxs('div', {
             style: { display: 'flex', gap: 6, flexWrap: 'wrap' },
-            children: [
-              jsx('button', {
-                type: 'button',
-                onClick: () => act(item.id, 'done'),
-                disabled: readOnly || busy === `${item.id}:done`,
-                style: todoBtn('primary'),
-                children: tr(lang, 'todo.done')
-              }),
-              jsx('button', {
-                type: 'button',
-                onClick: () => act(item.id, 'postpone'),
-                disabled: readOnly || busy === `${item.id}:postpone`,
-                style: todoBtn(),
-                children: tr(lang, 'todo.postpone')
-              }),
+            children: (bucket === 'decided'
+              ? // Settled rows get no 完成/推迟: the owner already ruled, so the only
+                // thing left is filing it away (结案) or reading the default action.
+                [
+                  jsx('button', {
+                    type: 'button',
+                    onClick: () => act(item.id, 'done'),
+                    disabled: readOnly || busy === `${item.id}:done`,
+                    style: todoBtn(),
+                    children: tr(lang, 'todo.archive')
+                  })
+                ]
+              : [
+                  jsx('button', {
+                    type: 'button',
+                    onClick: () => act(item.id, 'done'),
+                    disabled: readOnly || busy === `${item.id}:done`,
+                    style: todoBtn('primary'),
+                    children: tr(lang, 'todo.done')
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    onClick: () => act(item.id, 'postpone'),
+                    disabled: readOnly || busy === `${item.id}:postpone`,
+                    style: todoBtn(),
+                    children: tr(lang, 'todo.postpone')
+                  })
+                ]
+            ).concat([
               jsx('button', {
                 type: 'button',
                 onClick: () => setOpenId(expanded ? '' : item.id),
                 style: todoBtn(),
                 children: tr(lang, 'todo.detail')
               })
-            ]
+            ])
           })
         ]
       },
@@ -1860,7 +1901,7 @@ function TodoPage() {
           ? jsxs('div', {
               style: { display: 'flex', flexDirection: 'column', gap: 10 },
               children: TODO_BUCKETS.map(bucket => {
-                const items = rows.filter(item => (item.bucket || 'other') === bucket)
+                const items = rows.filter(item => todoBucketOf(item) === bucket)
                 if (!items.length) return null
                 const color = todoBucketColor(bucket)
                 return jsxs(

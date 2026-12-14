@@ -203,6 +203,36 @@ class TodoApiTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 409)
         self.assertEqual(before, self.ledger.read_text(encoding="utf-8"))
 
+    # ---------------------------------------------------------------- decided
+
+    def test_settled_rows_are_not_waiting_on_you(self) -> None:
+        """主人 already ruled (不换 / 放着) → dormant record, not a pending ask.
+
+        Bucketing purely by 「卡在谁」 used to file these under 等你拍板 with live
+        完成/推迟 buttons, so the section counted them as open while every row
+        read 「已拍板」. They belong in their own `decided` bucket.
+        """
+        extra = (
+            "| T30 | 换 fallback2 模型 | 12-10 | 主人 | ✅已拍板：不换 | 12-14 | 等真限流再动 |\n"
+            "| T31 | 电费容器恢复 | 12-10 | 条件 | ✅已拍板：放着 | 12-14 | cron 保持 paused |\n"
+        )
+        text = self.ledger.read_text(encoding="utf-8")
+        self.ledger.write_text(text.replace("\n## 已结案", extra + "\n## 已结案"), encoding="utf-8")
+
+        body = self.client.get(f"{BASE}/todos").json()
+        summary = body["summary"]
+        self.assertEqual(summary["decided"], 2)
+        self.assertEqual(summary["you"], 3)  # unchanged: settled rows must not count
+        self.assertEqual(summary["total"], 12)
+
+        for tid in ("T30", "T31"):
+            row = next(item for item in body["open"] if item["id"] == tid)
+            self.assertEqual(row["bucket"], "decided")
+        # The open ask is still a real ask.
+        self.assertEqual(
+            next(item for item in body["open"] if item["id"] == "T02")["bucket"], "you"
+        )
+
     def test_unknown_id_reports_without_writing(self) -> None:
         before = self.ledger.read_text(encoding="utf-8")
         body = self.client.post(f"{BASE}/todos/T99/action", json={"action": "done"}).json()

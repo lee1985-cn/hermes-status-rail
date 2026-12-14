@@ -128,6 +128,13 @@ Postpone / Detail per row, Undo on closed rows, a New-task form. Rows are bucket
 "blocked on" cell (`主人` → waiting on you, `我` → mine, `上游` → upstream, `自动` → automatic,
 `条件` → conditional; anything else → other).
 
+**Settled rows never count as waiting on you.** A state cell carrying `✅` / `已拍板` / `已结案`
+(e.g. `✅已拍板：不换`) means you already ruled and the row is kept only as a record. Those rows go to
+their own trailing **Decided** section with just Close out / Detail — no Done / Postpone. Bucketing
+purely by "blocked on" used to leave them under "waiting on you" with live buttons, so the section
+counted 4 while every row read 「已拍板」. The rule lives in both halves, so a gateway that has not been
+restarted since the update still renders correctly.
+
 If the markdown exists but the script does not, the page degrades to **read-only**: rows and ages are
 shown, every action is disabled, and the reason is printed once at the top. The plugin never creates
 the ledger, the script, or any directory for them.
