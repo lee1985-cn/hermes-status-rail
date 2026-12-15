@@ -121,7 +121,7 @@ Requirements (under the active `<hermes home>`). The **page and sidebar row** re
 | Path | What it is |
 |---|---|
 | `memory/pending-tasks.md` | a markdown table, one row per open item, 7 columns: `ID \| item \| raised \| blocked on \| state \| last checked \| next step`. Open rows start with `T<number>`; closed ones are `- ✅ MM-DD T12 …` lines further down |
-| `scripts/todo_ledger.py` | the write path. The plugin imports this file in-process (`sys.path` + `import`, then points its `BASE` / `LEDGER` / `UNDO` / `STATE` / `QUEUE` / `LOCK` module attributes at the active profile's `memory/` directory) and calls two functions: `apply_action(tid, action)` with `action` in `done` / `postpone` / `undo` / `detail`, and `add(title, who=..., state=..., next_=...)` returning `{id, title}`. Anything else — card refreshes, notifications, rotation — belongs to that script, not to the plugin |
+| `scripts/todo_ledger.py` | the write path. The plugin loads this file in-process by path into a per-profile module — without adding the profile's `scripts/` directory to `sys.path` — points its `BASE` / `LEDGER` / `UNDO` / `STATE` / `QUEUE` / `LOCK` module attributes at the active profile's `memory/` directory, and calls two functions: `apply_action(tid, action)` with `action` in `done` / `postpone` / `undo` / `detail`, and `add(title, who=..., state=..., next_=...)` returning `{id, title}`. Sibling helpers the script imports (e.g. `todo_card.py`) are loaded from the same profile's `scripts/` directory into that same isolated module graph. Anything else — card refreshes, notifications, rotation — belongs to that script, not to the plugin |
 
 Where the script exists the plugin shows a sidebar row and a full **Pending tasks** page: rows grouped
 by who is blocking them, Done / Postpone / Detail per row, Undo on closed rows, a New-task form. Where
@@ -174,7 +174,7 @@ settings, `GET /health` reports the state file and media directory, `GET /assets
 with a traversal guard.
 
 The plugin itself makes no network calls, has no telemetry, holds no credentials and spawns no
-subprocess. When the ledger integration is active it imports and runs the profile's own
+subprocess. When the ledger integration is active it loads and runs the profile's own
 `scripts/todo_ledger.py` in-process (see Pending tasks), so whatever that script does — refreshing a
 chat card over the network, writing its `.todo-*.json` state files next to the ledger — runs with the
 plugin host's permissions.

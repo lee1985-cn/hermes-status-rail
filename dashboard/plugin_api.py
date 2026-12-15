@@ -28,12 +28,18 @@ No personal path is baked into the code.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
 import secrets
 import shutil
+import sys
+import threading
 import time
+import types
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -723,29 +729,475 @@ def _scripts_dir() -> Path:
     return get_hermes_home() / "scripts"
 
 
+_LEDGER_LOCK = threading.RLock()
+_LEDGER_GRAPHS: dict[str, "_LedgerGraph"] = {}
+
+
+def _memory_paths(home: Path) -> tuple[tuple[str, str], ...]:
+    memory = home / "memory"
+    return (
+        ("BASE", str(memory)),
+        ("LEDGER", str(memory / "pending-tasks.md")),
+        ("UNDO", str(memory / ".todo-undo.json")),
+        ("STATE", str(memory / ".todo-card-state.json")),
+        ("QUEUE", str(memory / ".todo-notify-queue.json")),
+        ("LOCK", str(memory / ".todo-ledger.lock")),
+    )
+
+
+def _apply_memory_paths(module: types.ModuleType, home: Path, *, force: bool) -> None:
+    """Point a profile script's module-level paths at this profile's memory/."""
+    for attr, value in _memory_paths(home):
+        if force or hasattr(module, attr):
+            setattr(module, attr, value)
+
+
+class _ImportlibProxy:
+    """Module-local ``importlib`` wrapper: reload/import stay inside the graph."""
+
+    def __init__(self, graph: "_LedgerGraph"):
+        import importlib as _importlib
+
+        self._graph = graph
+        self._real = _importlib
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def reload(self, module):
+        with _LEDGER_LOCK:
+            graph = self._graph
+            logical = next((n for n, m in graph.siblings.items() if m is module), None)
+            if logical is not None and logical in graph.paths:
+                return graph.load(
+                    logical,
+                    graph.paths[logical],
+                    search_locations=graph.search.get(logical),
+                    force_paths=(logical == "todo_ledger"),
+                    target=module,
+                )
+            saved_path = list(sys.path)
+            try:
+                return self._real.reload(module)
+            finally:
+                sys.path[:] = saved_path
+
+    def import_module(self, name, package=None):
+        with _LEDGER_LOCK:
+            graph = self._graph
+            if package and name.startswith("."):
+                pkg = package
+                if pkg.startswith(graph.prefix + "_"):
+                    pkg = pkg[len(graph.prefix) + 1 :]
+                dots = len(name) - len(name.lstrip("."))
+                parts_pkg = pkg.split(".") if pkg else []
+                drop = dots - 1
+                if drop >= len(parts_pkg):
+                    raise ImportError("attempted relative import beyond top-level package")
+                base = ".".join(parts_pkg[: len(parts_pkg) - drop])
+                tail = name[dots:]
+                name = f"{base}.{tail}" if tail else base
+            parts = name.split(".")
+            if parts and (
+                _sibling_path(graph, parts[0]) is not None or parts[0] in graph.siblings
+            ):
+                top = _load_sibling(graph, parts[0])
+                if top is not None:
+                    if len(parts) == 1:
+                        return top
+                    _load_dotted(graph, top, parts[0], parts[1:], ())
+                    return graph.siblings.get(name, top)
+            return self._real.import_module(name, package)
+
+
+class _LedgerGraph:
+    """One profile's isolated script module graph."""
+
+    def __init__(self, key: str, home: Path, scripts_dir: Path):
+        self.key = key
+        self.home = home
+        self.scripts_dir = scripts_dir
+        self.prefix = "_hermes_status_rail_" + hashlib.sha1(
+            key.encode("utf-8")
+        ).hexdigest()[:12]
+        self.siblings: dict[str, types.ModuleType] = {}
+        self.stamps: dict[Path, tuple[int, int]] = {}
+        self.paths: dict[str, Path] = {}
+        self.search: dict[str, list[str] | None] = {}
+        self.loading: set[str] = set()
+        self.registered: dict[str, types.ModuleType] = {}
+        self.main: types.ModuleType | None = None
+
+    def stamp(self, path: Path) -> tuple[int, int]:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+
+    def valid(self) -> bool:
+        if self.main is None:
+            return False
+        for path, expected in self.stamps.items():
+            try:
+                if not path.is_file() or self.stamp(path) != expected:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def module_name(self, name: str) -> str:
+        return f"{self.prefix}_{name}"
+
+    def dispose(self) -> None:
+        for mod_name, module in self.registered.items():
+            if sys.modules.get(mod_name) is module:
+                sys.modules.pop(mod_name, None)
+        self.registered.clear()
+        for mod_name in list(sys.modules):
+            if mod_name == self.prefix or mod_name.startswith(self.prefix + "_"):
+                sys.modules.pop(mod_name, None)
+
+    def load(
+        self,
+        name: str,
+        path: Path,
+        *,
+        search_locations: list[str] | None = None,
+        force_paths: bool = False,
+        target: types.ModuleType | None = None,
+    ) -> types.ModuleType:
+        with _LEDGER_LOCK:
+            return self._load(
+                name,
+                path,
+                search_locations=search_locations,
+                force_paths=force_paths,
+                target=target,
+            )
+
+    def _load(
+        self,
+        name: str,
+        path: Path,
+        *,
+        search_locations: list[str] | None = None,
+        force_paths: bool = False,
+        target: types.ModuleType | None = None,
+    ) -> types.ModuleType:
+        module_name = self.module_name(name)
+        is_namespace = path.is_dir()
+        if is_namespace:
+            spec = importlib.machinery.ModuleSpec(
+                module_name, None, is_package=True
+            )
+            spec.submodule_search_locations = list(
+                search_locations or [str(path)]
+            )
+            if target is not None:
+                module = target
+            else:
+                module = types.ModuleType(module_name)
+            module.__path__ = list(spec.submodule_search_locations)
+            module.__file__ = None
+            module.__package__ = module_name
+            module.__spec__ = spec
+            module.__loader__ = None
+            module.__dict__["__builtins__"] = _profile_import_hook(self, name)
+            self.siblings[name] = module
+            self.paths[name] = path
+            self.search[name] = search_locations
+            self.registered[module_name] = module
+            sys.modules[module_name] = module
+            return module
+        spec = importlib.util.spec_from_file_location(
+            module_name, path, submodule_search_locations=search_locations
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}")
+        if target is not None:
+            module = target
+            module.__spec__ = spec
+            module.__loader__ = spec.loader
+            module.__package__ = spec.parent
+            module.__file__ = str(path)
+            if search_locations:
+                module.__path__ = list(search_locations)
+        else:
+            module = importlib.util.module_from_spec(spec)
+        module.__dict__["__builtins__"] = _profile_import_hook(self, name)
+        # Register before exec: import cycles resolve to the in-progress module,
+        # and dataclasses / typing / pickle can find it through sys.modules.
+        previous = self.siblings.get(name)
+        previous_path = self.paths.get(name)
+        previous_search = self.search.get(name)
+        self.siblings[name] = module
+        self.paths[name] = path
+        self.search[name] = search_locations
+        self.loading.add(name)
+        self.registered[module_name] = module
+        sys.modules[module_name] = module
+        saved_path = list(sys.path)
+        before_modules = set(sys.modules)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if previous is None:
+                self.siblings.pop(name, None)
+                self.paths.pop(name, None)
+                self.search.pop(name, None)
+            else:
+                self.siblings[name] = previous
+                if previous_path is not None:
+                    self.paths[name] = previous_path
+                if previous_search is not None:
+                    self.search[name] = previous_search
+            if sys.modules.get(module_name) is module:
+                if previous is not None:
+                    sys.modules[module_name] = previous
+                else:
+                    sys.modules.pop(module_name, None)
+            if previous is not None:
+                self.registered[module_name] = previous
+            else:
+                self.registered.pop(module_name, None)
+            raise
+        finally:
+            self.loading.discard(name)
+            sys.path[:] = saved_path
+        _apply_memory_paths(module, self.home, force=force_paths)
+        self.stamps[path] = self.stamp(path)
+        _adopt_leaked_modules(self, before_modules)
+        return module
+
+
+def _sibling_path(graph: "_LedgerGraph", name: str) -> tuple[Path, list[str] | None] | None:
+    file_path = graph.scripts_dir / f"{name}.py"
+    if file_path.is_file():
+        return file_path, None
+    pkg_dir = graph.scripts_dir / name
+    if not pkg_dir.is_dir():
+        return None
+    init = pkg_dir / "__init__.py"
+    if init.is_file():
+        return init, [str(pkg_dir)]
+    return pkg_dir, [str(pkg_dir)]
+
+
+def _load_graph_module(
+    graph: "_LedgerGraph",
+    name: str,
+    path: Path,
+    search_locations: list[str] | None = None,
+) -> types.ModuleType:
+    with _LEDGER_LOCK:
+        cached = graph.siblings.get(name)
+        if cached is not None:
+            if name in graph.loading:
+                return cached
+            expected = graph.stamps.get(path)
+            try:
+                fresh = expected is not None and graph.stamp(path) == expected
+            except OSError:
+                fresh = False
+            if fresh:
+                return cached
+        return graph.load(name, path, search_locations=search_locations)
+
+
+def _profile_import_hook(graph: "_LedgerGraph", own_name: str):
+    """Module-local ``__import__`` that resolves siblings from this profile.
+
+    A profile's ``todo_ledger.py`` (and its helpers such as ``todo_card.py``)
+    import sibling files with a bare ``import name``. Resolving those through
+    the process import path would hand one profile's helpers to another, so
+    files that live in this profile's own ``scripts/`` directory are loaded by
+    path into per-profile module objects; everything else uses normal imports.
+    """
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _import(name, globals=None, locals=None, fromlist=(), level=0):
+        with _LEDGER_LOCK:
+            return _import_locked(name, globals, locals, fromlist, level)
+
+    def _import_locked(name, globals=None, locals=None, fromlist=(), level=0):
+        if level > 0:
+            pkg = (globals or {}).get("__package__") or ""
+            if pkg.startswith(graph.prefix + "_"):
+                logical = pkg[len(graph.prefix) + 1 :]
+                parts_pkg = logical.split(".") if logical else []
+                drop = level - 1
+                if drop:
+                    parts_pkg = parts_pkg[:-drop] if drop < len(parts_pkg) else []
+                base = ".".join(parts_pkg)
+                full = f"{base}.{name}" if name else base
+                top_name = full.split(".")[0]
+                if top_name and (
+                    _sibling_path(graph, top_name) is not None
+                    or top_name in graph.siblings
+                ):
+                    top_mod = _load_sibling(graph, top_name)
+                    if top_mod is not None:
+                        return _load_dotted(
+                            graph, top_mod, top_name, full.split(".")[1:], fromlist
+                        )
+                return real_import(name, globals, locals, fromlist, level)
+        if name:
+            parts = name.split(".")
+            if parts[0] == "importlib":
+                real_mod = real_import(name, globals, locals, fromlist, level)
+                if len(parts) > 1 and fromlist:
+                    return real_mod
+                return _ImportlibProxy(graph)
+            if len(parts) == 1 and parts[0] == own_name:
+                current = graph.siblings.get(own_name)
+                if current is not None:
+                    return current
+            if (
+                _sibling_path(graph, parts[0]) is not None
+                or parts[0] in graph.siblings
+            ):
+                mod = _load_sibling(graph, parts[0])
+                if mod is not None:
+                    if len(parts) > 1:
+                        return _load_dotted(graph, mod, parts[0], parts[1:], fromlist)
+                    if fromlist:
+                        _load_fromlist(graph, mod, parts[0], fromlist)
+                    return mod
+        return real_import(name, globals, locals, fromlist, level)
+
+    namespace = dict(vars(builtins))
+    namespace["__import__"] = _import
+    return namespace
+
+
+def _load_sibling(graph: "_LedgerGraph", name: str) -> types.ModuleType | None:
+    with _LEDGER_LOCK:
+        found = _sibling_path(graph, name)
+        if found is None:
+            return graph.siblings.get(name)
+        path, search_locations = found
+        return _load_graph_module(graph, name, path, search_locations)
+
+
+def _load_fromlist(
+    graph: "_LedgerGraph", top_mod: types.ModuleType, top_name: str, fromlist
+) -> None:
+    with _LEDGER_LOCK:
+        base = graph.scripts_dir.joinpath(*top_name.split("."))
+        for item in fromlist or ():
+            if not isinstance(item, str) or item == "*" or hasattr(top_mod, item):
+                continue
+            full = f"{top_name}.{item}"
+            fp = base / f"{item}.py"
+            pkg = base / item
+            init = pkg / "__init__.py"
+            if fp.is_file():
+                setattr(top_mod, item, _load_graph_module(graph, full, fp))
+            elif init.is_file():
+                setattr(top_mod, item, _load_graph_module(graph, full, init, [str(pkg)]))
+            elif pkg.is_dir():
+                setattr(top_mod, item, _load_graph_module(graph, full, pkg, [str(pkg)]))
+            elif full in graph.siblings:
+                setattr(top_mod, item, graph.siblings[full])
+
+
+def _load_dotted(
+    graph: "_LedgerGraph",
+    top_mod: types.ModuleType,
+    top_name: str,
+    rest: list[str],
+    fromlist,
+) -> types.ModuleType:
+    with _LEDGER_LOCK:
+        parent = top_mod
+        parent_name = top_name
+        parent_dir = graph.scripts_dir.joinpath(*top_name.split("."))
+        for part in rest:
+            full = f"{parent_name}.{part}"
+            fp = parent_dir / f"{part}.py"
+            pkg = parent_dir / part
+            init = pkg / "__init__.py"
+            is_pkg = pkg.is_dir()
+            if fp.is_file():
+                child = _load_graph_module(graph, full, fp)
+            elif init.is_file():
+                child = _load_graph_module(graph, full, init, [str(pkg)])
+            elif is_pkg:
+                child = _load_graph_module(graph, full, pkg, [str(pkg)])
+            elif full in graph.siblings:
+                child = graph.siblings[full]
+            else:
+                raise ModuleNotFoundError(f"No module named {full!r}", name=full)
+            setattr(parent, part, child)
+            parent = child
+            parent_name = full
+            parent_dir = pkg if is_pkg else parent_dir / part
+        if fromlist:
+            if hasattr(parent, "__path__"):
+                _load_fromlist(graph, parent, parent_name, fromlist)
+            return parent
+        return top_mod
+
+
+def _adopt_leaked_modules(graph: "_LedgerGraph", before_modules: set[str]) -> None:
+    """Pop modules that escaped through the standard importer into this graph."""
+    for mod_name, module in list(sys.modules.items()):
+        if mod_name in before_modules or mod_name.startswith(graph.prefix):
+            continue
+        files: list[Path] = []
+        file = getattr(module, "__file__", None) or ""
+        if file:
+            try:
+                files.append(Path(file).resolve())
+            except Exception:
+                pass
+        for entry in getattr(module, "__path__", ()) or ():
+            try:
+                files.append(Path(entry).resolve())
+            except Exception:
+                pass
+        if not any(
+            graph.scripts_dir == p or graph.scripts_dir in p.parents for p in files
+        ):
+            continue
+        sys.modules.pop(mod_name, None)
+        if mod_name not in graph.siblings:
+            graph.siblings[mod_name] = module
+            module.__dict__["__builtins__"] = _profile_import_hook(graph, mod_name)
+            _apply_memory_paths(module, graph.home, force=False)
+            for p in files:
+                try:
+                    if p.is_file():
+                        graph.stamps[p] = graph.stamp(p)
+                        graph.paths.setdefault(mod_name, p)
+                except OSError:
+                    pass
+
+
 def _ledger_module():
-    """Import (fresh) the shared write path, pinned to this profile's home."""
-    import importlib
-    import sys
+    """Load this profile's ``scripts/todo_ledger.py`` into its own module graph.
 
-    scripts = str(_scripts_dir())
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
-    import todo_ledger
-
-    # todo_ledger resolves BASE from ~/.hermes at import time; a profile with its
-    # own home must not write into the default profile's ledger.
-    home = get_hermes_home() / "memory"
-    base = str(home)
-    if os.path.abspath(todo_ledger.BASE) != os.path.abspath(base):
-        todo_ledger = importlib.reload(todo_ledger)
-        todo_ledger.BASE = base
-        todo_ledger.LEDGER = str(home / "pending-tasks.md")
-        todo_ledger.UNDO = str(home / ".todo-undo.json")
-        todo_ledger.STATE = str(home / ".todo-card-state.json")
-        todo_ledger.QUEUE = str(home / ".todo-notify-queue.json")
-        todo_ledger.LOCK = str(home / ".todo-ledger.lock")
-    return todo_ledger
+    One dashboard process can serve several profiles. Each profile gets its own
+    graph of modules loaded by file path and cached on ``(scripts dir, home)``:
+    nothing is shared through plain ``todo_ledger`` / ``todo_card`` names in
+    ``sys.modules``, no per-request ``reload`` mutates shared state, sibling
+    helpers resolve from the same profile's ``scripts/`` directory, and any
+    ``sys.path`` change made by a script is restored after loading.
+    """
+    home = get_hermes_home().resolve()
+    scripts_dir = _scripts_dir().resolve()
+    key = f"{scripts_dir}\0{home}"
+    script = scripts_dir / "todo_ledger.py"
+    with _LEDGER_LOCK:
+        graph = _LEDGER_GRAPHS.get(key)
+        if graph is not None and graph.valid():
+            return graph.main
+        if graph is not None:
+            graph.dispose()
+        graph = _LedgerGraph(key, home, scripts_dir)
+        graph.main = graph.load("todo_ledger", script, force_paths=True)
+        _LEDGER_GRAPHS[key] = graph
+        return graph.main
 
 
 def _cells(line: str) -> list[str]:
@@ -802,10 +1254,10 @@ def _todos_snapshot() -> dict:
         # plugin ships: it only exists where the profile has its own write path
         # (scripts/todo_ledger.py). No script → the UI never registers, so other
         # installs see no ledger surface at all.
-        "available": (_scripts_dir() / "todo_ledger.py").exists(),
+        "available": (_scripts_dir() / "todo_ledger.py").is_file(),
         # Writing needs that same script; a profile that has the markdown but
         # lost the script gets a read-only page, never a 500.
-        "writable": (_scripts_dir() / "todo_ledger.py").exists(),
+        "writable": (_scripts_dir() / "todo_ledger.py").is_file(),
         "updated": "",
         "open": [],
         "closed": [],
@@ -887,6 +1339,14 @@ async def list_todos():
     return await asyncio.to_thread(_todos_snapshot)
 
 
+def _ledger_apply(tid: str, action: str) -> str:
+    return _ledger_module().apply_action(tid, action)
+
+
+def _ledger_add(title: str, who: str, state: str, next_: str) -> dict:
+    return _ledger_module().add(title, who=who, state=state, next_=next_)
+
+
 @router.post("/todos/{tid}/action")
 async def todo_action(tid: str, payload: dict | None = Body(default=None)):
     """Apply one ledger action (done / postpone / undo / detail)."""
@@ -895,16 +1355,15 @@ async def todo_action(tid: str, payload: dict | None = Body(default=None)):
         raise HTTPException(status_code=400, detail=f"action must be one of {_TODO_ACTIONS}")
     if not _TID_RE.match(tid or ""):
         raise HTTPException(status_code=400, detail="bad task id")
-    if not (_scripts_dir() / "todo_ledger.py").exists():
+    if not (_scripts_dir() / "todo_ledger.py").is_file():
         raise HTTPException(
             status_code=409,
             detail=f"read-only: {_scripts_dir() / 'todo_ledger.py'} not found",
         )
-    mod = _ledger_module()
     try:
-        # Writes touch disk under flock and may PATCH the Feishu card: keep it
-        # off the event loop.
-        message = await asyncio.to_thread(mod.apply_action, tid, action)
+        # Loading and writing touch disk (and may PATCH a chat card): keep the
+        # whole call off the event loop.
+        message = await asyncio.to_thread(_ledger_apply, tid, action)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"ledger write failed: {exc}")
     body = await asyncio.to_thread(_todos_snapshot)
@@ -922,16 +1381,13 @@ async def todo_add(payload: dict | None = Body(default=None)):
     who = str(data.get("who") or "主人").strip() or "主人"
     state = str(data.get("state") or "新提出").strip() or "新提出"
     next_ = str(data.get("next") or "").strip()
-    if not (_scripts_dir() / "todo_ledger.py").exists():
+    if not (_scripts_dir() / "todo_ledger.py").is_file():
         raise HTTPException(
             status_code=409,
             detail=f"read-only: {_scripts_dir() / 'todo_ledger.py'} not found",
         )
-    mod = _ledger_module()
     try:
-        added = await asyncio.to_thread(
-            lambda: mod.add(title, who=who, state=state, next_=next_)
-        )
+        added = await asyncio.to_thread(_ledger_add, title, who, state, next_)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"ledger write failed: {exc}")
     body = await asyncio.to_thread(_todos_snapshot)

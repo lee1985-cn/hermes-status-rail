@@ -102,7 +102,7 @@ profile 自己的工具维护的内容，写也只走那套工具。全新的安
 | 路径 | 是什么 |
 |---|---|
 | `memory/pending-tasks.md` | 一张 markdown 表，每条未结项一行，7 列：`ID \| 事项 \| 提出 \| 卡在谁 \| 状态 \| 最后核对 \| 下一步`。未结项以 `T<数字>` 开头，已结案是后面的 `- ✅ MM-DD T12 …` 行 |
-| `scripts/todo_ledger.py` | 写入口。插件把这个文件在进程内 import 进来（`sys.path` + `import`，并把它的 `BASE` / `LEDGER` / `UNDO` / `STATE` / `QUEUE` / `LOCK` 模块属性指到当前 profile 的 `memory/` 目录），然后调两个函数：`apply_action(tid, action)`（action 为 `done` / `postpone` / `undo` / `detail`）和 `add(title, who=..., state=..., next_=...)`（返回 `{id, title}`）。卡片刷新、推送、轮换这些都属于那个脚本，插件一概不管 |
+| `scripts/todo_ledger.py` | 写入口。插件按文件路径在进程内把它加载成当前 profile 独有的模块（不把 profile 的 `scripts/` 目录塞进 `sys.path`），把它的 `BASE` / `LEDGER` / `UNDO` / `STATE` / `QUEUE` / `LOCK` 模块属性指到当前 profile 的 `memory/` 目录，然后调两个函数：`apply_action(tid, action)`（action 为 `done` / `postpone` / `undo` / `detail`）和 `add(title, who=..., state=..., next_=...)`（返回 `{id, title}`）。脚本 import 的同目录辅助文件（比如 `todo_card.py`）也从同一个 profile 的 `scripts/` 目录加载进这张隔离的模块图。卡片刷新、推送、轮换这些都属于那个脚本，插件一概不管 |
 
 脚本在时，侧栏出现**待办台账**整页：按卡点分组、每行可完成 / 推迟 / 详情、已结案可撤销、可新建；
 markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、最老一条）。分组看「卡在谁」那一格
@@ -128,8 +128,8 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 | 部分 | 文件 | 跑在哪 | 干什么 |
 |---|---|---|---|
 | agent 部分 | `__init__.py` | Hermes 网关（Python） | 监听生命周期钩子，把状态写成一份 JSON 快照 |
-| 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、最近动作 |
-| 接口部分 | `dashboard/plugin_api.py` | 网关的 Web 服务 | 把 `/state`、`/config` 和头像素材提供给界面 |
+| 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、台账块、最近动作——外加「待办台账」整页 |
+| 接口部分 | `dashboard/plugin_api.py` | 网关的 Web 服务 | 把 `/state`、`/config`、头像素材和可选的 `/todos` 台账接口提供给界面 |
 
 三者在「一份 JSON 文件 + 一个小 HTTP 接口」处对接——界面读不了磁盘也看不到钩子，agent 又不会画画，
 所以快照就是那座桥。改动生效方式：`plugin_api.py` 要重启网关（路由在启动时挂载）；`desktop/plugin.js`
@@ -155,7 +155,7 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 - 别人的计划（全局兜底）不会赖在你这儿：全部完成 60 秒后就收起。
 
 插件自己不发网络请求、没有遥测、不需要任何凭据、也不起子进程。台账集成启用时，它会在进程内
-import 并运行 profile 自己的 `scripts/todo_ledger.py`（见「待办台账」）——那个脚本干什么（比如
+加载并运行 profile 自己的 `scripts/todo_ledger.py`（见「待办台账」）——那个脚本干什么（比如
 联网刷新聊天卡片、在台账旁边写 `.todo-*.json` 状态文件），都以插件宿主进程的权限执行。
 
 ## 开发与本地验证

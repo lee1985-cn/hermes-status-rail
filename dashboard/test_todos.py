@@ -8,13 +8,18 @@ Run: cd dashboard && python3 -m pytest test_todos.py -q
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
+import threading
+import types
 import unittest
 from pathlib import Path
 
+import hermes_constants
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -49,6 +54,146 @@ verified_at: 2026-12-11
 """
 
 
+LEDGER_SCRIPT = '''"""Self-contained test double for a profile-local todo_ledger.py."""
+import json
+import os
+import re
+from datetime import datetime
+
+BASE = os.path.expanduser("~/.hermes/memory")
+LEDGER = os.path.join(BASE, "pending-tasks.md")
+UNDO = os.path.join(BASE, ".todo-undo.json")
+STATE = os.path.join(BASE, ".todo-card-state.json")
+QUEUE = os.path.join(BASE, ".todo-notify-queue.json")
+LOCK = os.path.join(BASE, ".todo-ledger.lock")
+
+ROW = re.compile(r"^\\|\\s*(T\\d+)\\s*\\|(.*)\\|\\s*$")
+CLOSED = re.compile(r"^- ✅ (\\d\\d-\\d\\d) (T\\d+) (.*)$")
+
+
+def _today():
+    return datetime.now().strftime("%m-%d")
+
+
+def _read():
+    with open(LEDGER, encoding="utf-8") as fh:
+        return fh.read().splitlines()
+
+
+def _write(lines):
+    with open(LEDGER, "w", encoding="utf-8") as fh:
+        fh.write("\\n".join(lines) + "\\n")
+
+
+def _cells(line):
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _find(lines, tid):
+    for idx, line in enumerate(lines):
+        m = ROW.match(line)
+        if m and m.group(1) == tid:
+            return idx, _cells(line)
+    return None
+
+
+def _undo_load():
+    try:
+        with open(UNDO, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _undo_save(stack):
+    with open(UNDO, "w", encoding="utf-8") as fh:
+        json.dump(stack, fh, ensure_ascii=False)
+
+
+def _append_closed(lines, entry):
+    for idx, line in enumerate(lines):
+        if line.startswith("## 已结案"):
+            lines.insert(idx + 2, entry)
+            return
+    lines.extend(["", "## 已结案", "", entry])
+
+
+def apply_action(tid, action):
+    if action == "detail":
+        hit = _find(_read(), tid)
+        if hit is None:
+            return f"台账里找不到 `{tid}`"
+        cells = hit[1]
+        return f"**{tid}** {cells[1]}\\n下一步：{cells[6] if len(cells) > 6 else '—'}"
+    if action == "done":
+        lines = _read()
+        hit = _find(lines, tid)
+        if hit is None:
+            return f"台账里找不到 `{tid}`（可能已经结案了）"
+        idx, cells = hit
+        raw = lines.pop(idx)
+        entry = f"- ✅ {_today()} {tid} {cells[1]}（艾玛结案）"
+        stack = _undo_load()
+        stack.append({"tid": tid, "raw": raw, "entry": entry, "index": idx})
+        _undo_save(stack)
+        _append_closed(lines, entry)
+        _write(lines)
+        return f"✅ {tid} 已结案：{cells[1]}"
+    if action == "postpone":
+        lines = _read()
+        hit = _find(lines, tid)
+        if hit is None:
+            return f"台账里找不到 `{tid}`"
+        idx, cells = hit
+        while len(cells) < 7:
+            cells.append("—")
+        cells[5] = f"{_today()}（推迟）"
+        lines[idx] = "| " + " | ".join(cells) + " |"
+        _write(lines)
+        return f"⏰ {tid} 已标推迟（{_today()}）：{cells[1]}"
+    if action == "undo":
+        stack = _undo_load()
+        if not stack:
+            return "撤销栈是空的，没有可恢复的结案。"
+        pos = len(stack) - 1
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i].get("tid") == tid:
+                pos = i
+                break
+        item = stack.pop(pos)
+        lines = _read()
+        if not _find(lines, item["tid"]):
+            lines.insert(min(int(item.get("index", len(lines))), len(lines)), item["raw"])
+            if item["entry"] in lines:
+                lines.remove(item["entry"])
+            _write(lines)
+        _undo_save(stack)
+        return f"↩ 已撤销结案，`{item['tid']}` 回到待办表（未结案）。"
+    return f"未知动作 `{action}`"
+
+
+def add(title, who="主人", state="新提出", next_="", raised="", notify=True):
+    title = " ".join(str(title).split())
+    lines = _read()
+    nums = [int(m.group(1)[1:]) for line in lines for m in [ROW.match(line)] if m]
+    nums += [int(m.group(2)[1:]) for line in lines for m in [CLOSED.match(line)] if m]
+    tid = f"T{max(nums or [0]) + 1:02d}"
+    row = (
+        f"| {tid} | {title} | {raised or _today()} | {who} | {state} | "
+        f"{_today()} | {next_ or '待定'} |"
+    )
+    insert_at = len(lines)
+    for idx, line in enumerate(lines):
+        if line.startswith("## 已结案"):
+            insert_at = max(0, idx - 1)
+            break
+    lines.insert(insert_at, row)
+    _write(lines)
+    return {"id": tid, "title": title, "who": who, "state": state}
+'''
+
+
 class TodoApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -61,21 +206,27 @@ class TodoApiTests(unittest.TestCase):
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.ledger.write_text(FIXTURE, encoding="utf-8")
 
-        # The shared write path must be present in this home, exactly like the
-        # real one is in ~/.hermes/scripts.
+        # The write path must be present in this home, exactly like the real
+        # one is in ~/.hermes/scripts. A self-contained test double keeps the
+        # suite runnable on any machine/CI and never touches a real profile.
         scripts = self.home / "scripts"
         scripts.mkdir(parents=True, exist_ok=True)
-        real_scripts = Path.home() / ".hermes" / "scripts"
-        for name in ("todo_ledger.py", "todo_card.py"):
-            src = real_scripts / name
-            if src.exists():
-                shutil.copy2(src, scripts / name)
+        (scripts / "todo_ledger.py").write_text(LEDGER_SCRIPT, encoding="utf-8")
 
         app = FastAPI()
         app.include_router(plugin_api.router, prefix=BASE)
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
+        graphs = getattr(plugin_api, "_LEDGER_GRAPHS", None)
+        if graphs is not None:
+            for key, graph in list(graphs.items()):
+                if graph.home == self.home.resolve():
+                    graph.dispose()
+                    graphs.pop(key, None)
+        for name in list(sys.modules):
+            if name.startswith("_hermes_status_rail_"):
+                sys.modules.pop(name, None)
         if self._prev_home is None:
             os.environ.pop("HERMES_HOME", None)
         else:
@@ -266,6 +417,425 @@ class TodoApiTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertIn("找不到", body["message"])
         self.assertEqual(before, self.ledger.read_text(encoding="utf-8"))
+
+
+class ProfileIsolationTests(unittest.TestCase):
+    """Two profiles served by one dashboard process must never share ledger code.
+
+    Regression for the 0.6.7 loader: it prepended each profile's ``scripts/``
+    directory to ``sys.path`` and reused one ``todo_ledger`` module while
+    resetting its paths, so profile B ran profile A's script, concurrent
+    requests could write into each other's ledger, and ``sys.path`` stayed
+    polluted.
+    """
+
+    LEDGER = """---
+owner: {marker}
+---
+
+# 待办台账
+
+| ID | 事项 | 提出 | 卡在谁 | 状态 | 最后核对 | 下一步 |
+|---|---|---|---|---|---|---|
+| T01 | {marker} item | 12-10 | 主人 | 等你拍板 | 12-15 | next |
+"""
+
+    SCRIPT = """from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+BASE = os.path.expanduser("~/.hermes/memory")
+LEDGER = os.path.join(BASE, "pending-tasks.md")
+UNDO = os.path.join(BASE, ".todo-undo.json")
+STATE = os.path.join(BASE, ".todo-card-state.json")
+QUEUE = os.path.join(BASE, ".todo-notify-queue.json")
+LOCK = os.path.join(BASE, ".todo-ledger.lock")
+MARKER = __MARKER__
+
+
+@dataclass
+class _Marker:
+    value: str
+
+
+_CHECK = _Marker("ok")
+
+
+def apply_action(tid, action):
+    try:
+        import test_gate
+    except Exception:
+        test_gate = None
+    if test_gate is not None:
+        __ENTER__
+        test_gate.release.wait(5)
+    try:
+        import todo_card
+        helper = todo_card.MARKER
+    except Exception:
+        helper = "none"
+    with open(LEDGER, "a", encoding="utf-8") as fh:
+        fh.write("\\n<!-- " + MARKER + " " + tid + " " + action + " -->\\n")
+    return MARKER + ":" + helper + ":" + tid + ":" + action
+
+
+def add(title, who="主人", state="新提出", next_="", raised="", notify=True):
+    try:
+        import todo_card
+        helper = todo_card.MARKER
+    except Exception:
+        helper = "none"
+    with open(LEDGER, "a", encoding="utf-8") as fh:
+        fh.write("\\n<!-- " + MARKER + " add " + title + " " + helper + " -->\\n")
+    return {"id": "T99", "title": title}
+"""
+
+    SIBLING = """import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+LEDGER = os.path.expanduser("~/.hermes/memory/pending-tasks.md")
+UNDO = os.path.expanduser("~/.hermes/memory/.todo-undo.json")
+MARKER = __MARKER__
+"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home_a = self._profile("a")
+        self.home_b = self._profile("b")
+        self._prev_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(self.home_a)
+        plugin_api._cache.update(at=0.0, cfg=None)
+        graphs = getattr(plugin_api, "_LEDGER_GRAPHS", None)
+        if graphs is not None:
+            for graph in list(graphs.values()):
+                graph.dispose()
+            graphs.clear()
+        for name in ("test_gate", "todo_ledger", "todo_card"):
+            sys.modules.pop(name, None)
+
+    def tearDown(self) -> None:
+        sys.modules.pop("test_gate", None)
+        graphs = getattr(plugin_api, "_LEDGER_GRAPHS", None)
+        if graphs is not None:
+            for graph in list(graphs.values()):
+                graph.dispose()
+            graphs.clear()
+        for name in list(sys.modules):
+            if name.startswith("_hermes_status_rail_"):
+                sys.modules.pop(name, None)
+        if self._prev_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = self._prev_home
+        self._tmp.cleanup()
+
+    def _profile(self, marker: str) -> Path:
+        home = self.root / marker
+        (home / "memory").mkdir(parents=True)
+        (home / "scripts").mkdir(parents=True)
+        (home / "memory" / "pending-tasks.md").write_text(
+            self.LEDGER.format(marker=marker), encoding="utf-8"
+        )
+        enter = f"test_gate.{marker}_entered.set()"
+        (home / "scripts" / "todo_ledger.py").write_text(
+            self.SCRIPT.replace("__MARKER__", repr(f"profile-{marker}")).replace(
+                "__ENTER__", enter
+            ),
+            encoding="utf-8",
+        )
+        (home / "scripts" / "todo_card.py").write_text(
+            self.SIBLING.replace("__MARKER__", repr(f"helper-{marker}")), encoding="utf-8"
+        )
+        return home
+
+    def _run_action(self, home: Path, tid: str = "T01", action: str = "done") -> dict:
+        token = hermes_constants.set_hermes_home_override(home)
+        try:
+            return asyncio.run(plugin_api.todo_action(tid, {"action": action}))
+        finally:
+            hermes_constants.reset_hermes_home_override(token)
+
+    def _run_add(self, home: Path, title: str) -> dict:
+        token = hermes_constants.set_hermes_home_override(home)
+        try:
+            return asyncio.run(plugin_api.todo_add({"title": title, "who": "主人"}))
+        finally:
+            hermes_constants.reset_hermes_home_override(token)
+
+    def test_two_profiles_use_their_own_script_and_ledger(self) -> None:
+        body_a = self._run_action(self.home_a)
+        body_b = self._run_action(self.home_b)
+
+        self.assertEqual(body_a["message"], "profile-a:helper-a:T01:done")
+        self.assertEqual(body_b["message"], "profile-b:helper-b:T01:done")
+
+        ledger_a = (self.home_a / "memory" / "pending-tasks.md").read_text(encoding="utf-8")
+        ledger_b = (self.home_b / "memory" / "pending-tasks.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- profile-a T01 done -->", ledger_a)
+        self.assertNotIn("profile-b", ledger_a)
+        self.assertIn("<!-- profile-b T01 done -->", ledger_b)
+        self.assertNotIn("profile-a", ledger_b)
+
+    def test_concurrent_actions_do_not_cross_profiles(self) -> None:
+        gate = types.ModuleType("test_gate")
+        setattr(gate, "a_entered", threading.Event())
+        setattr(gate, "b_entered", threading.Event())
+        setattr(gate, "release", threading.Event())
+        a_entered_event = gate.a_entered  # type: ignore[attr-defined]
+        b_entered_event = gate.b_entered  # type: ignore[attr-defined]
+        release_event = gate.release  # type: ignore[attr-defined]
+        sys.modules["test_gate"] = gate
+
+        results: dict[str, dict] = {}
+
+        def worker(home: Path, key: str) -> None:
+            token = hermes_constants.set_hermes_home_override(home)
+            try:
+                results[key] = asyncio.run(
+                    plugin_api.todo_action("T01", {"action": "done"})
+                )
+            except Exception as exc:  # pragma: no cover - surfaced by the assert below
+                results[key] = {"error": exc}
+            finally:
+                hermes_constants.reset_hermes_home_override(token)
+
+        thread_a = threading.Thread(target=worker, args=(self.home_a, "a"))
+        thread_a.start()
+        a_entered = a_entered_event.wait(3)
+        thread_b = threading.Thread(target=worker, args=(self.home_b, "b"))
+        thread_b.start()
+        b_entered = b_entered_event.wait(3)
+        release_event.set()
+        thread_a.join(10)
+        thread_b.join(10)
+
+        self.assertTrue(a_entered, "profile A never reached apply_action")
+        self.assertTrue(b_entered, "profile B ran profile A's ledger module")
+        self.assertNotIn("error", results.get("a", {}))
+        self.assertNotIn("error", results.get("b", {}))
+        self.assertEqual(results["a"]["message"], "profile-a:helper-a:T01:done")
+        self.assertEqual(results["b"]["message"], "profile-b:helper-b:T01:done")
+
+        ledger_a = (self.home_a / "memory" / "pending-tasks.md").read_text(encoding="utf-8")
+        ledger_b = (self.home_b / "memory" / "pending-tasks.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- profile-a T01 done -->", ledger_a)
+        self.assertNotIn("profile-b", ledger_a)
+        self.assertIn("<!-- profile-b T01 done -->", ledger_b)
+        self.assertNotIn("profile-a", ledger_b)
+
+    def test_calls_leave_sys_path_and_sys_modules_untouched(self) -> None:
+        before = list(sys.path)
+        self._run_action(self.home_a)
+        self._run_action(self.home_b)
+        self.assertEqual(before, list(sys.path))
+        self.assertNotIn("todo_ledger", sys.modules)
+        self.assertNotIn("todo_card", sys.modules)
+        self.assertTrue(
+            any(
+                name.startswith("_hermes_status_rail_") and "todo_ledger" in name
+                for name in sys.modules
+            )
+        )
+
+    def test_sibling_helpers_get_the_profile_memory_paths(self) -> None:
+        self._run_action(self.home_a)
+        token = hermes_constants.set_hermes_home_override(self.home_a)
+        try:
+            mod = plugin_api._ledger_module()
+        finally:
+            hermes_constants.reset_hermes_home_override(token)
+        self.assertEqual(mod.LEDGER, str(self.home_a / "memory" / "pending-tasks.md"))
+        graph = next(
+            g for g in plugin_api._LEDGER_GRAPHS.values() if g.home == self.home_a.resolve()
+        )
+        card = graph.siblings["todo_card"]
+        self.assertEqual(card.LEDGER, str(self.home_a / "memory" / "pending-tasks.md"))
+        self.assertEqual(card.UNDO, str(self.home_a / "memory" / ".todo-undo.json"))
+
+    def test_todo_add_is_isolated_per_profile(self) -> None:
+        body_a = self._run_add(self.home_a, "alpha task")
+        body_b = self._run_add(self.home_b, "beta task")
+        body_a2 = self._run_add(self.home_a, "alpha2 task")
+        self.assertIn("alpha task", body_a["message"])
+        self.assertIn("beta task", body_b["message"])
+        self.assertIn("alpha2 task", body_a2["message"])
+        ledger_a = (self.home_a / "memory" / "pending-tasks.md").read_text(encoding="utf-8")
+        ledger_b = (self.home_b / "memory" / "pending-tasks.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- profile-a add alpha task helper-a -->", ledger_a)
+        self.assertIn("<!-- profile-a add alpha2 task helper-a -->", ledger_a)
+        self.assertNotIn("beta task", ledger_a)
+        self.assertNotIn("profile-b", ledger_a)
+        self.assertIn("<!-- profile-b add beta task helper-b -->", ledger_b)
+        self.assertNotIn("alpha", ledger_b)
+        self.assertNotIn("profile-a", ledger_b)
+
+    def test_script_and_sibling_edits_invalidate_the_graph(self) -> None:
+        first = self._run_action(self.home_a)
+        self.assertIn("profile-a:helper-a", first["message"])
+
+        script = self.home_a / "scripts" / "todo_ledger.py"
+        script.write_text(
+            script.read_text(encoding="utf-8").replace("profile-a", "profile-a2") + "\n# v2\n",
+            encoding="utf-8",
+        )
+        second = self._run_action(self.home_a)
+        self.assertIn("profile-a2:helper-a", second["message"])
+
+        helper = self.home_a / "scripts" / "todo_card.py"
+        helper.write_text(
+            helper.read_text(encoding="utf-8").replace("helper-a", "helper-a2") + "\n# v2\n",
+            encoding="utf-8",
+        )
+        third = self._run_action(self.home_a)
+        self.assertIn("profile-a2:helper-a2", third["message"])
+
+    def test_package_relative_imports_and_importlib_helpers(self) -> None:
+        home = self.root / "pkg-home"
+        (home / "memory").mkdir(parents=True)
+        scripts = home / "scripts"
+        (scripts / "pkg").mkdir(parents=True)
+        (home / "memory" / "pending-tasks.md").write_text(
+            self.LEDGER.format(marker="pkg"), encoding="utf-8"
+        )
+        (scripts / "pkg" / "__init__.py").write_text(
+            "import os\n"
+            "from . import helper\n"
+            "LEDGER = os.path.expanduser('~/.hermes/memory/pending-tasks.md')\n",
+            encoding="utf-8",
+        )
+        (scripts / "pkg" / "util.py").write_text("NAME = 'u'\n", encoding="utf-8")
+        (scripts / "pkg" / "helper.py").write_text(
+            "import os\n"
+            "from . import util\n"
+            "LEDGER = os.path.expanduser('~/.hermes/memory/pending-tasks.md')\n"
+            "MARK = 'helper-u'\n"
+            "def mark():\n"
+            "    return 'helper-' + util.NAME\n"
+            "def rel():\n"
+            "    import importlib\n"
+            "    return importlib.import_module('.util', __package__).NAME\n",
+            encoding="utf-8",
+        )
+        (scripts / "pkg" / "builder.py").write_text(
+            "from .helper import mark\n"
+            "def build():\n"
+            "    return mark()\n",
+            encoding="utf-8",
+        )
+        (scripts / "todo_ledger.py").write_text(
+            "import os\n"
+            "import sys\n"
+            "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+            "import importlib\n"
+            "import pkg\n"
+            "from importlib import resources\n"
+            "from importlib.util import spec_from_file_location\n"
+            "from pkg.builder import build\n"
+            "BASE = os.path.expanduser('~/.hermes/memory')\n"
+            "LEDGER = os.path.join(BASE, 'pending-tasks.md')\n"
+            "def apply_action(tid, action):\n"
+            "    pkg.helper.MARK = 'dirty'\n"
+            "    reloaded = importlib.reload(pkg.helper)\n"
+            "    inplace = reloaded is pkg.helper and pkg.helper.MARK == 'helper-u'\n"
+            "    card = importlib.import_module('pkg.helper')\n"
+            "    return (build() + ':' + card.mark() + ':' + card.rel() + ':' +\n"
+            "            str(inplace) + ':' + str('pkg.helper' in sys.modules))\n",
+            encoding="utf-8",
+        )
+
+        before = list(sys.path)
+        body = self._run_action(home)
+        body2 = self._run_action(home)
+        self.assertEqual(before, list(sys.path))
+        self.assertEqual(body["message"], "helper-u:helper-u:u:True:False")
+        self.assertEqual(body2["message"], "helper-u:helper-u:u:True:False")
+        self.assertNotIn("pkg", sys.modules)
+        self.assertNotIn("pkg.helper", sys.modules)
+
+        token = hermes_constants.set_hermes_home_override(home)
+        try:
+            mod = plugin_api._ledger_module()
+        finally:
+            hermes_constants.reset_hermes_home_override(token)
+        self.assertEqual(mod.LEDGER, str(home / "memory" / "pending-tasks.md"))
+        graph = next(
+            g for g in plugin_api._LEDGER_GRAPHS.values() if g.home == home.resolve()
+        )
+        self.assertEqual(
+            graph.siblings["pkg.helper"].LEDGER,
+            str(home / "memory" / "pending-tasks.md"),
+        )
+
+    def test_top_level_cycle_between_scripts_loads(self) -> None:
+        home = self.root / "cycle-home"
+        (home / "memory").mkdir(parents=True)
+        scripts = home / "scripts"
+        scripts.mkdir(parents=True)
+        (home / "memory" / "pending-tasks.md").write_text(
+            self.LEDGER.format(marker="cyc"), encoding="utf-8"
+        )
+        (scripts / "todo_ledger.py").write_text(
+            "import cyc_b\n"
+            "MARKER = 'cyc-a'\n"
+            "def apply_action(tid, action):\n"
+            "    return MARKER + '+' + cyc_b.MARKER\n",
+            encoding="utf-8",
+        )
+        (scripts / "cyc_b.py").write_text(
+            "import todo_ledger\n"
+            "MARKER = 'cyc-b'\n",
+            encoding="utf-8",
+        )
+        body = self._run_action(home)
+        self.assertEqual(body["message"], "cyc-a+cyc-b")
+
+    def test_namespace_package_imports_work(self) -> None:
+        home = self.root / "ns-home"
+        (home / "memory").mkdir(parents=True)
+        scripts = home / "scripts"
+        (scripts / "ns_pkg").mkdir(parents=True)
+        (home / "memory" / "pending-tasks.md").write_text(
+            self.LEDGER.format(marker="ns"), encoding="utf-8"
+        )
+        (scripts / "ns_pkg" / "sub.py").write_text(
+            "import os\n"
+            "LEDGER = os.path.expanduser('~/.hermes/memory/pending-tasks.md')\n"
+            "MARKER = 'ns-sub'\n",
+            encoding="utf-8",
+        )
+        (scripts / "todo_ledger.py").write_text(
+            "import os\n"
+            "import sys\n"
+            "from ns_pkg import sub\n"
+            "BASE = os.path.expanduser('~/.hermes/memory')\n"
+            "LEDGER = os.path.join(BASE, 'pending-tasks.md')\n"
+            "def apply_action(tid, action):\n"
+            "    import importlib\n"
+            "    mod = importlib.import_module('ns_pkg.sub')\n"
+            "    return sub.MARKER + ':' + mod.MARKER\n",
+            encoding="utf-8",
+        )
+        before = list(sys.path)
+        body = self._run_action(home)
+        body2 = self._run_action(home)
+        self.assertEqual(before, list(sys.path))
+        self.assertEqual(body["message"], "ns-sub:ns-sub")
+        self.assertEqual(body2["message"], "ns-sub:ns-sub")
+        self.assertNotIn("ns_pkg", sys.modules)
+        self.assertNotIn("ns_pkg.sub", sys.modules)
+        graph = next(
+            g for g in plugin_api._LEDGER_GRAPHS.values() if g.home == home.resolve()
+        )
+        self.assertEqual(
+            graph.siblings["ns_pkg.sub"].LEDGER,
+            str(home / "memory" / "pending-tasks.md"),
+        )
 
 
 if __name__ == "__main__":
