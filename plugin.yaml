@@ -1,18 +1,18 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.6.6
+version: 0.6.7
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
   todo_list, and a short action history. Agent half turns lifecycle hooks into
   one JSON snapshot; the desktop half renders it as a native pane and can also
   be served to the browser Webapp. Generic by default: no personal media, no
-  personal paths — name, language and avatar are plugin settings. When the
-  profile keeps a pending-task ledger (memory/pending-tasks.md), the rail also
-  renders a summary block and a full "Pending tasks" page for that profile's
-  own ledger, writing only through its own scripts/todo_ledger.py. Without both
-  files nothing registers — no block, no page, no sidebar row.
+  personal paths — name, language and avatar are plugin settings. Optional
+  profile-local ledger: where the profile already keeps scripts/todo_ledger.py,
+  the rail adds a "Pending tasks" page and a sidebar row (plus a summary block
+  when memory/pending-tasks.md is present too); without the script nothing
+  registers. Ledger writes import and run that profile's own script in-process.
 author: lee1985-cn
 requires_hermes: ">=0.23.0"
 provides_hooks:

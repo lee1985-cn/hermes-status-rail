@@ -115,19 +115,23 @@ This is **not a feature the plugin ships**. It is an integration point for a pro
 keeps its own task ledger — the rail renders whatever that profile's tooling maintains, and writes
 only through that tooling. A fresh install sees **nothing**: no block, no sidebar row, no page.
 
-Requirements (both must exist, under the active `<hermes home>`):
+Requirements (under the active `<hermes home>`). The **page and sidebar row** register only when
+`scripts/todo_ledger.py` exists; the rail's summary block additionally needs `memory/pending-tasks.md`:
 
 | Path | What it is |
 |---|---|
 | `memory/pending-tasks.md` | a markdown table, one row per open item, 7 columns: `ID \| item \| raised \| blocked on \| state \| last checked \| next step`. Open rows start with `T<number>`; closed ones are `- ✅ MM-DD T12 …` lines further down |
-| `scripts/todo_ledger.py` | the write path. The plugin calls exactly two functions: `apply_action(tid, action)` with `action` in `done` / `postpone` / `undo` / `detail`, and `add(title, who=..., state=..., next_=...)` returning `{id, title}`. Anything else — card refreshes, notifications, rotation — belongs to that script, not to the plugin |
+| `scripts/todo_ledger.py` | the write path. The plugin imports this file in-process (`sys.path` + `import`, then points its `BASE` / `LEDGER` / `UNDO` / `STATE` / `QUEUE` / `LOCK` module attributes at the active profile's `memory/` directory) and calls two functions: `apply_action(tid, action)` with `action` in `done` / `postpone` / `undo` / `detail`, and `add(title, who=..., state=..., next_=...)` returning `{id, title}`. Anything else — card refreshes, notifications, rotation — belongs to that script, not to the plugin |
 
-Where both exist the plugin shows a summary block in the rail (total, one count per owner bucket,
-the oldest item) and a full **Pending tasks** page: rows grouped by who is blocking them, Done /
-Postpone / Detail per row, Undo on closed rows, a New-task form. Rows are bucketed by the
-"blocked on" cell and the sections keep the ledger's own words: **主人 / 艾玛 / 上游 / 自动 / 条件**
-(anything else → other), with **已拍板** last. The `我` bucket is labelled with the plugin's display
-name (`display_name`, default `Hermes`), so renaming the assistant renames that section too.
+Where the script exists the plugin shows a sidebar row and a full **Pending tasks** page: rows grouped
+by who is blocking them, Done / Postpone / Detail per row, Undo on closed rows, a New-task form. Where
+the markdown exists too it also shows a summary block in the rail (total, one count per owner bucket,
+the oldest item). Rows are bucketed by the "blocked on" cell, which carries the ledger's own words —
+**主人 / 我 / 上游 / 自动 / 条件** (`cron` counts as 自动; anything else → other) — and the section
+labels are localized in the UI (English: Owner / Assistant / Upstream / Automatic / Conditional /
+Decided). The `我` bucket is labelled with the plugin's display name (`display_name`, default
+`Hermes`), so renaming the assistant renames that section too. The New-task owner dropdown offers
+those Chinese ledger values.
 
 **Settled rows never count as waiting on you.** A state cell carrying `✅` / `已拍板` / `已结案`
 (e.g. `✅已拍板：不换`) means you already ruled and the row is kept only as a record. Those rows go to
@@ -136,9 +140,10 @@ purely by "blocked on" used to leave them under "waiting on you" with live butto
 counted 4 while every row read 「已拍板」. The rule lives in both halves, so a gateway that has not been
 restarted since the update still renders correctly.
 
-If the markdown exists but the script does not, the page degrades to **read-only**: rows and ages are
-shown, every action is disabled, and the reason is printed once at the top. The plugin never creates
-the ledger, the script, or any directory for them.
+Without the script nothing registers: no page, no sidebar row, no summary block. A profile that has
+the script but not the markdown still gets the page, which reports the missing ledger. The plugin
+never creates the ledger or the script; its own snapshot lives under its plugin-data folder (the
+`state_file` setting can move it), and plugin settings live in the profile's config.
 
 ## How it works
 
@@ -168,7 +173,11 @@ Writes go to the state file and are broadcast to a connected desktop/webapp; the
 settings, `GET /health` reports the state file and media directory, `GET /assets/<path>` serves media
 with a traversal guard.
 
-No network calls, no telemetry, no credentials.
+The plugin itself makes no network calls, has no telemetry, holds no credentials and spawns no
+subprocess. When the ledger integration is active it imports and runs the profile's own
+`scripts/todo_ledger.py` in-process (see Pending tasks), so whatever that script does — refreshing a
+chat card over the network, writing its `.todo-*.json` state files next to the ledger — runs with the
+plugin host's permissions.
 
 ### When the task card shows
 
