@@ -4,8 +4,8 @@
 
 A right-hand status rail for [Hermes Agent](https://hermes-agent.nousresearch.com): an avatar, a live
 state (thinking / working / creating / milestone / done), the current task card driven by the agent's
-`todo_list`, and a short action history. One package serves both the desktop app and the browser
-Webapp (`:9120`).
+`todo_list`, a short action history, and a Context card showing context-window pressure and session
+tokens. One package serves both the desktop app and the browser Webapp (`:9120`).
 
 **[Install in Hermes Desktop](hermes://plugin/install?repo=lee1985-cn/hermes-status-rail&enable=1)** —
 or see [Install](#install) below.
@@ -28,7 +28,8 @@ files. A still frame is in [docs/screenshot.webp](docs/screenshot.webp); the 2:1
 [docs/banner.webp](docs/banner.webp).
 
 **What you get:** an avatar that shows what the agent is doing, a card listing the current plan (driven by
-the agent's `todo_list`), and the last few actions — in the right-hand rail of the desktop app and of the
+the agent's `todo_list`), the last few actions, and a Context card (context window pressure + cumulative
+session tokens) — in the right-hand rail of the desktop app and of the
 browser Webapp. Everything visible is a setting; with the defaults the package ships no media at all (the
 avatar is drawn in code), so it carries nothing personal.
 
@@ -153,7 +154,7 @@ hacking on the plugin:
 | Part | File | Runs in | Does |
 |---|---|---|---|
 | Agent side | `__init__.py` | the Hermes gateway (Python) | listens to lifecycle hooks and writes one JSON snapshot |
-| UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, ledger block, history — plus the Pending tasks page |
+| UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, ledger block, history, Context meter — plus the Pending tasks page |
 | API side | `dashboard/plugin_api.py` | the gateway's web server | serves `/state`, `/config`, the avatar media and the optional `/todos` ledger routes to the UI |
 
 They meet at a JSON file plus a small HTTP API — the UI cannot read the disk or see hooks, and the agent
@@ -185,6 +186,22 @@ plugin host's permissions.
 - A plan whose items are **all done stays on the card**: the header gets an "all done" chip and the count reads `6/6`, so a finished round is still readable. Only a plan older than 24 hours is dropped.
 - "No plan yet" appears only when the current session never had one.
 - A plan borrowed from another session (global fallback) is not kept around: it disappears 60 seconds after its last item is done.
+
+### The Context card
+
+A permanent card at the bottom of the rail, read straight from the desktop host's
+`host.state.focusedUsage` — the same live usage payload the built-in status-bar gauge uses, so it costs
+no RPC and no polling:
+
+- **Current context** — `context_used / context_max` (prompt pressure vs. the model window), with a
+  `~` prefix when the backend marks the figure as estimated.
+- **Share bar** — the rounded percentage; blue below 75%, amber from 75%, red from 90%.
+- **Session total** — cumulative tokens for this session (input + cache read/write + output).
+- Hover shows the breakdown: input, output, cache hit rate, API calls.
+
+A fresh draft or a resumed session with no turn in this gateway process carries no numbers yet; the
+card then shows `—` / "No data yet" instead of a fake 0. It is display-only and injects nothing into
+the agent.
 
 ## Development
 

@@ -51,6 +51,13 @@ const MESSAGES = {
     'plan.allDone': 'all done',
     'history.title': 'Recent actions',
     'history.empty': 'Nothing yet',
+    'ctx.title': 'Context',
+    'ctx.empty': 'No data yet',
+    'ctx.total': n => `Total ${n} tokens`,
+    'ctx.tipIn': 'in',
+    'ctx.tipOut': 'out',
+    'ctx.tipCache': 'cache hit',
+    'ctx.tipCalls': 'calls',
     'updated': when => `Updated ${when}`,
     'preview.title': 'Preview state (this card only)',
     'preview.on': 'preview',
@@ -131,6 +138,13 @@ const MESSAGES = {
     'plan.allDone': '已完成',
     'history.title': '最近动作',
     'history.empty': '还没动手',
+    'ctx.title': '上下文',
+    'ctx.empty': '暂无数据',
+    'ctx.total': n => `累计 ${n} tokens`,
+    'ctx.tipIn': '输入',
+    'ctx.tipOut': '输出',
+    'ctx.tipCache': '缓存命中',
+    'ctx.tipCalls': '调用',
     'updated': when => `更新于 ${when}`,
     'preview.title': '预览状态（只影响这块卡片）',
     'preview.on': '预览中',
@@ -297,6 +311,139 @@ function planVisible(plan, state, now, stateAge) {
 }
 
 const mark = t => (t.done ? '✓' : t.s === 'cancelled' ? '✕' : t.s === 'in_progress' ? '●' : '○')
+
+// ------------------------------------------------------------ context meter
+//
+// The focused session's live usage comes straight from the desktop host
+// (`host.state.focusedUsage`), the same payload the built-in status-bar
+// context gauge reads — streamed by the backend, no RPC and no polling.
+//   context_used / context_max → current prompt pressure vs the model window
+//   context_percent             → the backend's rounded share (0-100)
+//   total                       → the session's cumulative tokens
+//                                 (input + cache read/write + output)
+// A fresh draft or a resumed session with no turn in this gateway process
+// carries no numbers; the card then shows a dash rather than a fake 0.
+
+const NO_USAGE = atom(null)
+
+/** 375000 → "375k", 33700000 → "33.7M" — same rules as the built-in gauge. */
+const compactNumber = value => {
+  const num = Number(value ?? 0)
+  if (!Number.isFinite(num) || num <= 0) return '0'
+  const scaled = (v, suffix) => `${v.toFixed(1).replace(/\.0$/, '')}${suffix}`
+  if (num >= 999950) return scaled(num / 1000000, 'M')
+  if (num >= 999.5) return scaled(num / 1000, 'k')
+  return `${Math.round(num)}`
+}
+
+function contextStats(usage) {
+  if (!usage || typeof usage !== 'object') return null
+  const used = Number(usage.context_used)
+  const max = Number(usage.context_max)
+  const hasCtx = Number.isFinite(max) && max > 0 && Number.isFinite(used) && used >= 0
+  const rawPct =
+    typeof usage.context_percent === 'number' && Number.isFinite(usage.context_percent)
+      ? usage.context_percent
+      : hasCtx
+        ? (used / max) * 100
+        : 0
+  const total = Number(usage.total)
+  return {
+    hasCtx,
+    used: hasCtx ? used : 0,
+    max: hasCtx ? max : 0,
+    pct: Math.max(0, Math.min(100, Math.round(rawPct))),
+    estimated: Boolean(usage.context_estimated),
+    total: Number.isFinite(total) && total > 0 ? total : 0
+  }
+}
+
+function ContextCard({ usage, lang }) {
+  const s = contextStats(usage)
+  const hasAny = Boolean(s && (s.hasCtx || s.total > 0))
+  const color =
+    s && s.hasCtx
+      ? s.pct >= 90
+        ? COLORS.error
+        : s.pct >= 75
+          ? COLORS.working
+          : COLORS.idle
+      : 'var(--ui-text-tertiary, #888)'
+  const parts = []
+  if (hasAny && usage) {
+    if (Number.isFinite(Number(usage.input))) parts.push(`${tr(lang, 'ctx.tipIn')} ${compactNumber(usage.input)}`)
+    if (Number.isFinite(Number(usage.output))) parts.push(`${tr(lang, 'ctx.tipOut')} ${compactNumber(usage.output)}`)
+    if (typeof usage.cache_hit_pct === 'number' && Number.isFinite(usage.cache_hit_pct)) {
+      parts.push(`${tr(lang, 'ctx.tipCache')} ${Math.round(usage.cache_hit_pct)}%`)
+    }
+    if (Number.isFinite(Number(usage.calls))) parts.push(`${tr(lang, 'ctx.tipCalls')} ${Math.round(Number(usage.calls))}`)
+  }
+  const muted = { fontSize: 11, color: 'var(--ui-text-tertiary, #888)' }
+  return jsxs('div', {
+    title: parts.length ? parts.join(' · ') : undefined,
+    style: {
+      flex: '0 0 auto',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 6,
+      padding: 10,
+      borderRadius: 10,
+      border: '1px solid var(--ui-border, rgba(127,127,127,0.25))',
+      background: 'var(--ui-surface-1, rgba(127,127,127,0.06))'
+    },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: 6 },
+        children: [
+          jsx('span', { style: { fontWeight: 600 }, children: tr(lang, 'ctx.title') }),
+          jsx('span', {
+            style: {
+              marginLeft: 'auto',
+              color,
+              fontSize: 11,
+              fontVariantNumeric: 'tabular-nums'
+            },
+            children: s && s.hasCtx ? `${s.estimated ? '~' : ''}${s.pct}%` : '—'
+          })
+        ]
+      }),
+      jsx('div', {
+        style: {
+          height: 6,
+          borderRadius: 999,
+          background: 'var(--ui-border, rgba(127,127,127,0.25))',
+          overflow: 'hidden'
+        },
+        children: jsx('div', {
+          style: {
+            width: `${s && s.hasCtx ? s.pct : 0}%`,
+            height: '100%',
+            background: color,
+            transition: 'width .3s ease'
+          }
+        })
+      }),
+      hasAny
+        ? jsx('div', {
+            style: {
+              fontSize: 11,
+              color: 'var(--ui-text-secondary, #aaa)',
+              fontVariantNumeric: 'tabular-nums'
+            },
+            children: s.hasCtx
+              ? `${s.estimated ? '~' : ''}${compactNumber(s.used)} / ${compactNumber(s.max)}`
+              : '— / —'
+          })
+        : jsx('div', { style: muted, children: tr(lang, 'ctx.empty') }),
+      hasAny
+        ? jsx('div', {
+            style: { ...muted, fontVariantNumeric: 'tabular-nums' },
+            children: tr(lang, 'ctx.total', s.total ? compactNumber(s.total) : '—')
+          })
+        : null
+    ]
+  })
+}
 
 /** Tab lead icon. The redesign's side panel draws a tab's hover ✕ over its
  *  LEADING ICON — a pane that declares no `tabLead` gets the ✕ painted on top
@@ -1009,6 +1156,10 @@ function EmmaRail() {
   const [, setTick] = useState(0)
   const focused = useValue(host.state.focusedSessionId)
   const gateway = useValue(host.state.gateway)
+  // Older shells may not expose focusedUsage; the fallback atom keeps the card
+  // mounted (showing "—") instead of crashing the whole rail.
+  const usageAtom = (host && host.state && host.state.focusedUsage) || NO_USAGE
+  const usage = useValue(usageAtom)
   const sid = focused || ''
 
   // Re-render every second so the TTL rules follow the clock.
@@ -1364,6 +1515,9 @@ function EmmaRail() {
             : jsx('div', { style: { color: 'var(--ui-text-tertiary, #888)', fontSize: 11 }, children: tr(lang, 'history.empty') })
         ]
       }),
+
+      // Context / token meter — always on, bottom of the rail.
+      jsx(ContextCard, { usage, lang }),
 
       jsx('div', {
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-tertiary, #888)', textAlign: 'right' },
