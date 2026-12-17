@@ -1219,20 +1219,25 @@ function EmmaRail() {
   // mounted (showing "—") instead of crashing the whole rail.
   const usageAtom = (host && host.state && host.state.focusedUsage) || NO_USAGE
   const usage = useValue(usageAtom)
+  // The session store keys rows by the STORED id (local-…); focusedSessionId is
+  // the gateway's short runtime id (8 hex) and never matches a state.db row.
+  const storedAtom = (host && host.state && host.state.focusedStoredSessionId) || NO_USAGE
+  const focusedStored = useValue(storedAtom)
   const sid = focused || ''
+  const statsSid = focusedStored || sid
 
   // Session counters (turns / tool steps / elapsed) for the Context card.
   // Fetched from the plugin's own backend route, keyed to the focused session;
   // a missing route (older backend) or unknown session simply hides the row.
   const [stats, setStats] = useState(null)
   useEffect(() => {
-    if (!sid) {
+    if (!statsSid) {
       setStats(null)
       return
     }
     let alive = true
     const load = () => {
-      rest('/session-stats?session_id=' + encodeURIComponent(sid))
+      rest('/session-stats?session_id=' + encodeURIComponent(statsSid))
         .then(d => {
           if (alive) setStats(d && d.available ? d : null)
         })
@@ -1246,7 +1251,7 @@ function EmmaRail() {
       alive = false
       clearInterval(timer)
     }
-  }, [sid])
+  }, [statsSid])
 
   // Re-render every second so the TTL rules follow the clock.
   useEffect(() => {
