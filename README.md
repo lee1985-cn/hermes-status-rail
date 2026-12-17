@@ -155,7 +155,7 @@ hacking on the plugin:
 |---|---|---|---|
 | Agent side | `__init__.py` | the Hermes gateway (Python) | listens to lifecycle hooks and writes one JSON snapshot |
 | UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, ledger block, history, Context meter — plus the Pending tasks page |
-| API side | `dashboard/plugin_api.py` | the gateway's web server | serves `/state`, `/config`, the avatar media and the optional `/todos` ledger routes to the UI |
+| API side | `dashboard/plugin_api.py` | the gateway's web server | serves `/state`, `/config`, `/session-stats`, the avatar media and the optional `/todos` ledger routes to the UI |
 
 They meet at a JSON file plus a small HTTP API — the UI cannot read the disk or see hooks, and the agent
 cannot draw, so the snapshot is the bridge. After changing `plugin_api.py` restart the gateway (its routes
@@ -197,6 +197,11 @@ no RPC and no polling:
   `~` prefix when the backend marks the figure as estimated.
 - **Share bar** — the rounded percentage; blue below 75%, amber from 75%, red from 90%.
 - **Session total** — cumulative tokens for this session (input + cache read/write + output).
+- **Session row** — `turns · steps · elapsed` (e.g. `3 turns · 137 steps · 25m`), read from the
+  profile's session store (`state.db`) through the plugin's `/session-stats` route: turns are user
+  messages, steps are tool calls, elapsed counts up live while the session runs and stops at
+  `ended_at` once it is closed. Hidden for a session with no stored row yet or on an older backend
+  without that route.
 - Hover shows the breakdown: input, output, cache hit rate, API calls.
 
 A fresh draft or a resumed session with no turn in this gateway process carries no numbers yet; the
@@ -214,7 +219,7 @@ hermes plugins doctor hermes-status-rail                       # runtime load an
 
 ```bash
 python3 -m unittest test_hooks                              # agent half: hooks, snapshot, settings
-cd dashboard && python3 -m unittest test_sets test_todos    # HTTP API: avatar sets, pending-task ledger
+cd dashboard && python3 -m unittest test_sets test_todos test_session_stats    # HTTP API: avatar sets, pending-task ledger, session stats
 ```
 
 `test_hooks.py` runs against a throwaway `HERMES_HOME` (the module's `get_hermes_home` is patched), so it

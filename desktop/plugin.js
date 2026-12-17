@@ -58,6 +58,9 @@ const MESSAGES = {
     'ctx.tipOut': 'out',
     'ctx.tipCache': 'cache hit',
     'ctx.tipCalls': 'calls',
+    'stats.title': 'Session',
+    'stats.turns': n => `${n} turn${n === 1 ? '' : 's'}`,
+    'stats.steps': n => `${n} step${n === 1 ? '' : 's'}`,
     'updated': when => `Updated ${when}`,
     'preview.title': 'Preview state (this card only)',
     'preview.on': 'preview',
@@ -145,6 +148,9 @@ const MESSAGES = {
     'ctx.tipOut': '输出',
     'ctx.tipCache': '缓存命中',
     'ctx.tipCalls': '调用',
+    'stats.title': '会话',
+    'stats.turns': n => `${n} 轮`,
+    'stats.steps': n => `${n} 步`,
     'updated': when => `更新于 ${when}`,
     'preview.title': '预览状态（只影响这块卡片）',
     'preview.on': '预览中',
@@ -358,9 +364,42 @@ function contextStats(usage) {
   }
 }
 
-function ContextCard({ usage, lang }) {
+/** 45s / 4m / 1h 5m — compact elapsed time for the session row. */
+const compactDuration = ms => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  const rem = m % 60
+  return rem ? `${h}h ${rem}m` : `${h}h`
+}
+
+/** Elapsed time of the session: ended_at when closed, else the clock. */
+function sessionElapsed(stats) {
+  const started = Number(stats && stats.started_at)
+  if (!Number.isFinite(started) || started <= 0) return ''
+  const ended = Number(stats && stats.ended_at)
+  const end = Number.isFinite(ended) && ended > 0 ? ended : Date.now() / 1000
+  return compactDuration(Math.max(0, end - started) * 1000)
+}
+
+function ContextCard({ usage, lang, stats }) {
   const s = contextStats(usage)
   const hasAny = Boolean(s && (s.hasCtx || s.total > 0))
+  // Session counters (turns / tool steps / elapsed) come from the plugin's own
+  // /session-stats route, read from the profile's session store. Missing route
+  // (older backend) or an unknown session just hides this row.
+  const st = stats && stats.available !== false ? stats : null
+  const statsText = st
+    ? [
+        tr(lang, 'stats.turns', Math.max(0, Math.round(Number(st.turns) || 0))),
+        tr(lang, 'stats.steps', Math.max(0, Math.round(Number(st.steps) || 0))),
+        sessionElapsed(st)
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
   const color =
     s && s.hasCtx
       ? s.pct >= 90
@@ -439,6 +478,26 @@ function ContextCard({ usage, lang }) {
         ? jsx('div', {
             style: { ...muted, fontVariantNumeric: 'tabular-nums' },
             children: tr(lang, 'ctx.total', s.total ? compactNumber(s.total) : '—')
+          })
+        : null,
+      statsText
+        ? jsxs('div', {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              borderTop: '1px solid var(--ui-border, rgba(127,127,127,0.2))',
+              paddingTop: 6,
+              fontSize: 11,
+              fontVariantNumeric: 'tabular-nums'
+            },
+            children: [
+              jsx('span', { style: { color: 'var(--ui-text-secondary, #aaa)' }, children: tr(lang, 'stats.title') }),
+              jsx('span', {
+                style: { marginLeft: 'auto', color: 'var(--ui-text-tertiary, #888)' },
+                children: statsText
+              })
+            ]
           })
         : null
     ]
@@ -1162,6 +1221,33 @@ function EmmaRail() {
   const usage = useValue(usageAtom)
   const sid = focused || ''
 
+  // Session counters (turns / tool steps / elapsed) for the Context card.
+  // Fetched from the plugin's own backend route, keyed to the focused session;
+  // a missing route (older backend) or unknown session simply hides the row.
+  const [stats, setStats] = useState(null)
+  useEffect(() => {
+    if (!sid) {
+      setStats(null)
+      return
+    }
+    let alive = true
+    const load = () => {
+      rest('/session-stats?session_id=' + encodeURIComponent(sid))
+        .then(d => {
+          if (alive) setStats(d && d.available ? d : null)
+        })
+        .catch(() => {
+          if (alive) setStats(null)
+        })
+    }
+    load()
+    const timer = setInterval(load, 5000)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [sid])
+
   // Re-render every second so the TTL rules follow the clock.
   useEffect(() => {
     const beat = setInterval(() => setTick(x => x + 1), 1000)
@@ -1517,7 +1603,7 @@ function EmmaRail() {
       }),
 
       // Context / token meter — always on, bottom of the rail.
-      jsx(ContextCard, { usage, lang }),
+      jsx(ContextCard, { usage, lang, stats }),
 
       jsx('div', {
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-tertiary, #888)', textAlign: 'right' },

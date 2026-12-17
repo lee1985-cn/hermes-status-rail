@@ -3,6 +3,9 @@
 Mounted at /api/plugins/hermes-status-rail/:
   GET /state                     status snapshot (frontend polling fallback; also
                                  carries the `ui` block when the agent half is newer)
+  GET /session-stats             focused session's turns / tool steps / start time,
+                                 read-only from the profile's state.db (for the rail's
+                                 Context card)
   GET /config                    resolved presentation settings (debug / debugging UI)
   GET /assets/<rel path>         avatar media (mp4/jpg/png/svg); plugins cannot import
                                  media, so it is served from here
@@ -448,6 +451,69 @@ async def state():
     data.setdefault("display_name", ui["name"])
     data.setdefault("ui", ui)
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/session-stats")
+async def session_stats(session_id: str = Query(default="")):
+    """Turn / step / elapsed counters for one session, read-only from state.db.
+
+    The rail's Context card shows "N turns · M steps · Xm" next to the context
+    meter. Hermes keeps these numbers in the profile's session store (the
+    `sessions` row: started_at, tool_call_count, ended_at; user turns are the
+    `role='user'` messages), so this route answers straight from SQLite without
+    touching the live agent. `available: false` (never a 500) for a bad id, a
+    missing store or an unknown session — the card simply hides the line.
+    """
+    return JSONResponse(
+        await asyncio.to_thread(_session_stats, session_id),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+def _session_stats(session_id: str) -> dict:
+    sid = str(session_id or "").strip()
+    if not sid or not _SESSION_ID_RE.match(sid):
+        return {"available": False, "reason": "bad session id"}
+    db = get_hermes_home() / "state.db"
+    if not db.is_file():
+        return {"available": False, "reason": "no session store"}
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+    except Exception as exc:
+        return {"available": False, "reason": f"session store unreadable: {exc}"}
+    try:
+        row = con.execute(
+            "SELECT started_at, last_activity_at, ended_at, message_count, tool_call_count, api_call_count"
+            " FROM sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        if not row:
+            return {"available": False, "reason": "unknown session"}
+        turns = con.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user'",
+            (sid,),
+        ).fetchone()[0]
+    except Exception as exc:
+        return {"available": False, "reason": f"session store query failed: {exc}"}
+    finally:
+        con.close()
+    started_at, last_activity_at, ended_at, message_count, tool_call_count, api_call_count = row
+    return {
+        "available": True,
+        "session_id": sid,
+        "turns": int(turns or 0),
+        "steps": int(tool_call_count or 0),
+        "messages": int(message_count or 0),
+        "api_calls": int(api_call_count or 0),
+        "started_at": float(started_at or 0),
+        "last_activity_at": float(last_activity_at or 0),
+        "ended_at": float(ended_at) if ended_at else None,
+    }
 
 
 @router.get("/assets/{rel_path:path}")

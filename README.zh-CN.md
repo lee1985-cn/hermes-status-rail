@@ -131,7 +131,7 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 |---|---|---|---|
 | agent 部分 | `__init__.py` | Hermes 网关（Python） | 监听生命周期钩子，把状态写成一份 JSON 快照 |
 | 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、台账块、最近动作、上下文卡片——外加「待办台账」整页 |
-| 接口部分 | `dashboard/plugin_api.py` | 网关的 Web 服务 | 把 `/state`、`/config`、头像素材和可选的 `/todos` 台账接口提供给界面 |
+| 接口部分 | `dashboard/plugin_api.py` | 网关的 Web 服务 | 把 `/state`、`/config`、`/session-stats`、头像素材和可选的 `/todos` 台账接口提供给界面 |
 
 三者在「一份 JSON 文件 + 一个小 HTTP 接口」处对接——界面读不了磁盘也看不到钩子，agent 又不会画画，
 所以快照就是那座桥。改动生效方式：`plugin_api.py` 要重启网关（路由在启动时挂载）；`desktop/plugin.js`
@@ -164,6 +164,10 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 - **当前上下文** —— `context_used / context_max`（当前提示词压力 / 模型窗口）；后端标为估算时前面带 `~`。
 - **占用进度条** —— 四舍五入的百分比；75% 以下蓝色，75% 起橙色，90% 起红色。
 - **本会话累计** —— 这个会话累计 tokens（输入 + 缓存读写 + 输出）。
+- **会话一行** —— `轮数 · 步数 · 时长`（如 `3 轮 · 137 步 · 25m`），由插件自己的
+  `/session-stats` 接口从 profile 的会话库（`state.db`）读出：轮 = 用户消息数、步 = 工具调用数、
+  时长在会话进行中实时走表，会话结束后停在 `ended_at`。新草稿还没有会话记录、或旧后端没有这个
+  接口时，这一行自动隐藏。
 - 鼠标悬停显示明细：输入、输出、缓存命中率、API 调用次数。
 
 新建的草稿会话、或本进程里还没跑过一轮的续接会话没有这些数字，卡片显示 `—` /「暂无数据」，
@@ -184,7 +188,7 @@ hermes plugins doctor hermes-status-rail                       # 运行期加载
 
 ```bash
 python3 -m unittest test_hooks                              # agent 半：钩子、快照、设置
-cd dashboard && python3 -m unittest test_sets test_todos    # HTTP 接口：形象套、待办台账
+cd dashboard && python3 -m unittest test_sets test_todos test_session_stats    # HTTP 接口：形象套、待办台账、会话统计
 ```
 
 `test_hooks.py` 跑在临时 `HERMES_HOME` 上（模块的 `get_hermes_home` 被替换），不会碰到真实状态文件。
