@@ -274,7 +274,7 @@ function maybeDiag(ctx, data) {
       version: (data && data.version) || '',
       has_stored: Boolean(storedAtomNow),
       has_usage: Boolean(host && host.state && host.state.focusedUsage),
-      stored_prefix: stored ? String(stored).slice(0, 16) : '',
+      stored_prefix: stored ? String(stored).slice(0, 12) : '',
       show: {
         context: show.context !== false,
         stats: show.stats !== false,
@@ -1271,8 +1271,10 @@ function EmmaRail() {
   const showPlan = show.plan !== false
   const showHistory = show.history !== false
   useEffect(() => {
-    if (!storedSid || !showStats) {
-      setStats(null)
+    // Clear the previous session's numbers first: switching sessions must not
+    // show the old counts while the new request is in flight.
+    setStats(null)
+    if (!storedSid || !showStats || !showContext) {
       return
     }
     let alive = true
@@ -1291,7 +1293,7 @@ function EmmaRail() {
       alive = false
       clearInterval(timer)
     }
-  }, [storedSid, showStats])
+  }, [storedSid, showStats, showContext])
 
   // Re-render every second so the TTL rules follow the clock.
   useEffect(() => {
@@ -1652,7 +1654,7 @@ function EmmaRail() {
 
       // Context / token meter — bottom of the rail, gated by the show switch
       // and by the shell actually exposing focusedUsage.
-      showContext ? jsx(ContextCard, { usage, lang, stats: showStats ? stats : null }) : null,
+      showContext ? jsx(ContextCard, { usage, lang, stats: showStats && stats && stats.session_id === storedSid ? stats : null }) : null,
 
       jsx('div', {
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-tertiary, #888)', textAlign: 'right' },
@@ -2370,15 +2372,18 @@ export default {
     }
 
     // One data source: poll fallback + instant broadcast, shared by rail and chip.
-    const apply = next => {
+    // /diag is only sent from the /state poll: the broadcast payload has no
+    // `version`, so reporting from both paths made the shape alternate and
+    // posted on nearly every event.
+    const apply = (next, opts) => {
       if (!next || typeof next !== 'object') return
       $rail.set(next)
       if (next.ui && next.ui.name) setTitle(next.ui.name)
-      maybeDiag(ctx, next)
+      if (opts && opts.diag) maybeDiag(ctx, next)
     }
     const pull = () => {
       Promise.resolve(ctx.rest('/state'))
-        .then(apply)
+        .then(data => apply(data, { diag: true }))
         .catch(() => {})
     }
     // Expose the plugin's own REST door + refresh to the module-level component

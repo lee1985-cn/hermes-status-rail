@@ -181,7 +181,13 @@ settings, `GET /health` reports the state file and media directory, `GET /assets
 with a traversal guard.
 
 The plugin itself makes no network calls, has no telemetry, holds no credentials and spawns no
-subprocess. When the ledger integration is active it loads and runs the profile's own
+subprocess. It does write local diagnostic lines to the Hermes log (info level, deduped to one line
+per shape/session per 5 minutes, session ids truncated to 12 chars): `client diag` from the desktop
+half's `POST /diag` capability report (plugin version, available host atoms, the six show switches,
+focused stored-id prefix),
+and `session-stats ok` / `session-stats miss` when the Context card's `/session-stats` route answers
+— nothing leaves the machine. `GET /session-stats` opens the profile's `state.db` read-only and runs
+two SELECTs (the session row and its user-message count). When the ledger integration is active it loads and runs the profile's own
 `scripts/todo_ledger.py` in-process (see Pending tasks), so whatever that script does — refreshing a
 chat card over the network, writing its `.todo-*.json` state files next to the ledger — runs with the
 plugin host's permissions.
@@ -225,7 +231,7 @@ hermes plugins doctor hermes-status-rail                       # runtime load an
 
 ```bash
 python3 -m unittest test_hooks                              # agent half: hooks, snapshot, settings
-cd dashboard && python3 -m unittest test_sets test_todos test_session_stats    # HTTP API: avatar sets, pending-task ledger, session stats
+cd dashboard && python3 -m unittest test_plugin_api test_sets test_todos test_session_stats    # HTTP API: diagnostics/state, avatar sets, pending-task ledger, session stats
 ```
 
 `test_hooks.py` runs against a throwaway `HERMES_HOME` (the module's `get_hermes_home` is patched), so it

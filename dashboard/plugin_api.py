@@ -36,6 +36,7 @@ import importlib.machinery
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -238,6 +239,7 @@ def _ui(cfg: dict) -> dict:
         "tagline": str(cfg.get("tagline") or ""),
         "language": _language(),
         "avatar": avatar,
+        "assets_dir": str(_assets_dir()),
         "media": media,
         "set": set_info,
         "show": {
@@ -483,12 +485,16 @@ async def state():
     except Exception as exc:  # a broken file still needs to render as something
         data = {"state": "error", "task": f"state file unreadable: {exc}", "tasks": [], "history": [], "updated": ""}
     ui = _ui(cfg)
-    # state.json's ui block is written by the agent half (one turn behind); the
-    # settings the user just flipped must show up now, so overlay the fresh
-    # presentation keys while keeping the snapshot's own media/assets data.
+    # The fresh ui block is the base: the settings the user just flipped must
+    # show up now, and a missing snapshot must still carry media/assets_dir/set
+    # (otherwise a media avatar stays blank until the first agent turn writes
+    # state.json). Snapshot-only keys are kept for older agent halves.
     raw_ui = data.get("ui")
-    merged: dict = dict(raw_ui) if isinstance(raw_ui, dict) else {}
-    merged.update({k: ui[k] for k in ("name", "tagline", "language", "avatar", "show") if k in ui})
+    merged: dict = dict(ui)
+    if isinstance(raw_ui, dict):
+        for key, value in raw_ui.items():
+            if key not in merged:
+                merged[key] = value
     data["ui"] = merged
     data.setdefault("display_name", ui["name"])
     data["version"] = _version()
@@ -514,20 +520,58 @@ async def session_stats(session_id: str = Query(default="")):
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+def _short_sid(session_id: str) -> str:
+    """Log-safe session id: enough to tell local-… from an 8-hex runtime id."""
+    sid = str(session_id or "")
+    return sid[:12] + ("..." if len(sid) > 12 else "")
+
+
+_STATS_MISS_LOCK = threading.Lock()
+_STATS_MISS_SEEN: dict = {}
+_DEDUPE_TTL = 300.0
+_DEDUPE_CAP = 200
+_DIAG_SHOW_KEYS = ("context", "stats", "todos", "preview", "plan", "history")
+
+
+def _dedupe_fresh(key, now: float | None = None) -> bool:
+    """Shared bounded TTL dedupe table for diag / stats hit / stats miss.
+
+    Entries older than the TTL are dropped on every call and each category
+    (key[0]) is trimmed to its own cap, so a long-running gateway cannot grow
+    the table without bound and one path cannot evict another's entries.
+    """
+    now = time.monotonic() if now is None else now
+    category = key[0] if isinstance(key, tuple) and key else ""
+    with _STATS_MISS_LOCK:
+        expired = [k for k, t in _STATS_MISS_SEEN.items() if now - float(t or 0) >= _DEDUPE_TTL]
+        for k in expired:
+            _STATS_MISS_SEEN.pop(k, None)
+        last = _STATS_MISS_SEEN.get(key)
+        if last is not None and now - float(last) < _DEDUPE_TTL:
+            return False
+        _STATS_MISS_SEEN[key] = now
+        same = [
+            k for k in _STATS_MISS_SEEN
+            if (k[0] if isinstance(k, tuple) and k else "") == category
+        ]
+        if len(same) > _DEDUPE_CAP:
+            overflow = len(same) - _DEDUPE_CAP
+            oldest = sorted(same, key=lambda k: _STATS_MISS_SEEN.get(k, 0.0))[:overflow]
+            for k in oldest:
+                _STATS_MISS_SEEN.pop(k, None)
+        return True
+
+
 def _note_stats_hit(result: dict) -> None:
     """One info line per session per 5 min when the route answers — proves the
     client is sending a usable stored id without flooding the log."""
-    key = ("hit", str(result.get("session_id") or ""))
-    now = time.monotonic()
-    with _STATS_MISS_LOCK:
-        last = _STATS_MISS_SEEN.get(key, 0.0)
-        if now - last < 300.0:
-            return
-        _STATS_MISS_SEEN[key] = now
+    sid = str(result.get("session_id") or "")
+    if not _dedupe_fresh(("hit", sid)):
+        return
     try:
         logger.info(
             "session-stats ok: session_id=%r turns=%s steps=%s",
-            str(result.get("session_id") or "")[:128],
+            _short_sid(sid),
             result.get("turns"),
             result.get("steps"),
         )
@@ -545,30 +589,25 @@ async def diag(body: dict = Body(default=None)):
     stale loaded plugin copy without guessing from the UI.
     """
     info = body if isinstance(body, dict) else {}
+    raw_show = info.get("show")
+    if not isinstance(raw_show, dict):
+        raw_show = {}
     shape = {
         "version": str(info.get("version") or "")[:24],
         "has_stored": bool(info.get("has_stored")),
         "has_usage": bool(info.get("has_usage")),
-        "stored_prefix": str(info.get("stored_prefix") or "")[:24],
-        "show": info.get("show") if isinstance(info.get("show"), dict) else {},
+        "stored_prefix": str(info.get("stored_prefix") or "")[:12],
+        # Only the known switches, coerced to bool: an arbitrary payload can
+        # neither bloat the log line nor grow the dedupe key.
+        "show": {key: bool(raw_show.get(key)) for key in _DIAG_SHOW_KEYS},
     }
-    key = ("diag", repr(sorted(shape.items())))
-    now = time.monotonic()
-    with _STATS_MISS_LOCK:
-        last = _STATS_MISS_SEEN.get(key, 0.0)
-        fresh = now - last >= 300.0
-        if fresh:
-            _STATS_MISS_SEEN[key] = now
-    if fresh:
+    key = ("diag", json.dumps(shape, sort_keys=True, ensure_ascii=False))
+    if _dedupe_fresh(key):
         try:
             logger.info("client diag: %s", shape)
         except Exception:
             pass
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
-
-
-_STATS_MISS_LOCK = threading.Lock()
-_STATS_MISS_SEEN: dict = {}
 
 
 def _note_stats_miss(session_id: str, reason: str) -> None:
@@ -579,27 +618,44 @@ def _note_stats_miss(session_id: str, reason: str) -> None:
     sent a stored id (`local-…`) or a runtime id (8 hex) — the two cases look
     identical in the UI (row hidden).
     """
-    now = time.monotonic()
-    key = (session_id[:128], reason[:80])
-    with _STATS_MISS_LOCK:
-        last = _STATS_MISS_SEEN.get(key, 0.0)
-        if now - last < 300.0:
-            return
-        _STATS_MISS_SEEN[key] = now
-        if len(_STATS_MISS_SEEN) > 200:
-            for k in sorted(_STATS_MISS_SEEN, key=lambda k: _STATS_MISS_SEEN.get(k, 0.0))[:100]:
-                _STATS_MISS_SEEN.pop(k, None)
+    sid = str(session_id or "")
+    short_reason = str(reason or "")[:80]
+    if not _dedupe_fresh(("miss", sid[:128], short_reason)):
+        return
     try:
         logger.info(
             "session-stats miss: session_id=%r reason=%s",
-            session_id[:128],
-            reason,
+            _short_sid(sid),
+            short_reason,
         )
     except Exception:
         pass
 
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float_or_none(value):
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _session_stats(session_id: str) -> dict:
@@ -612,9 +668,11 @@ def _session_stats(session_id: str) -> dict:
     import sqlite3
 
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
-    except Exception as exc:
-        return {"available": False, "reason": f"session store unreadable: {exc}"}
+        # as_uri() percent-encodes ? # % in the home path; a raw f-string URI
+        # would split the path or drop the query.
+        con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+    except Exception:
+        return {"available": False, "reason": "session store unreadable"}
     try:
         row = con.execute(
             "SELECT started_at, last_activity_at, ended_at, message_count, tool_call_count, api_call_count"
@@ -627,22 +685,24 @@ def _session_stats(session_id: str) -> dict:
             "SELECT COUNT(*) FROM messages WHERE session_id = ? AND role = 'user'",
             (sid,),
         ).fetchone()[0]
-    except Exception as exc:
-        return {"available": False, "reason": f"session store query failed: {exc}"}
+        started_at, last_activity_at, ended_at, message_count, tool_call_count, api_call_count = row
+        return {
+            "available": True,
+            "session_id": sid,
+            "turns": _safe_int(turns),
+            "steps": _safe_int(tool_call_count),
+            "messages": _safe_int(message_count),
+            "api_calls": _safe_int(api_call_count),
+            "started_at": _safe_float(started_at),
+            "last_activity_at": _safe_float(last_activity_at),
+            "ended_at": _safe_float_or_none(ended_at) if ended_at not in (None, "") else None,
+        }
+    except Exception:
+        # Never leak local paths / exception text to the client; the log has
+        # the short reason and the operator can inspect state.db directly.
+        return {"available": False, "reason": "session store query failed"}
     finally:
         con.close()
-    started_at, last_activity_at, ended_at, message_count, tool_call_count, api_call_count = row
-    return {
-        "available": True,
-        "session_id": sid,
-        "turns": int(turns or 0),
-        "steps": int(tool_call_count or 0),
-        "messages": int(message_count or 0),
-        "api_calls": int(api_call_count or 0),
-        "started_at": float(started_at or 0),
-        "last_activity_at": float(last_activity_at or 0),
-        "ended_at": float(ended_at) if ended_at else None,
-    }
 
 
 @router.get("/assets/{rel_path:path}")

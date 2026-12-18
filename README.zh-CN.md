@@ -179,7 +179,11 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 新建的草稿会话、或本进程里还没跑过一轮的续接会话没有这些数字，卡片显示 `—` /「暂无数据」，
 不会画一个假的 0。卡片只做展示，不往 agent 里注入任何提醒。
 
-插件自己不发网络请求、没有遥测、不需要任何凭据、也不起子进程。台账集成启用时，它会在进程内
+插件自己不发网络请求、没有遥测、不需要任何凭据、也不起子进程。它会往 Hermes 本地日志写诊断行
+（info 级别，同一形态/会话 5 分钟只记一行，会话 id 截断到 12 字符）：桌面端 `POST /diag` 的能力
+上报（插件版本、宿主原子是否可用、六个显示开关、聚焦会话 id 前缀）记 `client diag`；Context 卡调 `/session-stats`
+命中/未命中记 `session-stats ok` / `session-stats miss` —— 都不会离开本机。`GET /session-stats`
+只读打开 profile 的 `state.db`，跑两条 SELECT（会话行 + 用户消息数）。台账集成启用时，它会在进程内
 加载并运行 profile 自己的 `scripts/todo_ledger.py`（见「待办台账」）——那个脚本干什么（比如
 联网刷新聊天卡片、在台账旁边写 `.todo-*.json` 状态文件），都以插件宿主进程的权限执行。
 
@@ -194,7 +198,7 @@ hermes plugins doctor hermes-status-rail                       # 运行期加载
 
 ```bash
 python3 -m unittest test_hooks                              # agent 半：钩子、快照、设置
-cd dashboard && python3 -m unittest test_sets test_todos test_session_stats    # HTTP 接口：形象套、待办台账、会话统计
+cd dashboard && python3 -m unittest test_plugin_api test_sets test_todos test_session_stats    # HTTP 接口：诊断/状态、形象套、待办台账、会话统计
 ```
 
 `test_hooks.py` 跑在临时 `HERMES_HOME` 上（模块的 `get_hermes_home` 被替换），不会碰到真实状态文件。
