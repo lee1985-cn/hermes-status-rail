@@ -503,7 +503,30 @@ async def session_stats(session_id: str = Query(default="")):
     result = await asyncio.to_thread(_session_stats, session_id)
     if not result.get("available"):
         _note_stats_miss(str(session_id or ""), str(result.get("reason") or ""))
+    else:
+        _note_stats_hit(result)
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+def _note_stats_hit(result: dict) -> None:
+    """One info line per session per 5 min when the route answers — proves the
+    client is sending a usable stored id without flooding the log."""
+    key = ("hit", str(result.get("session_id") or ""))
+    now = time.monotonic()
+    with _STATS_MISS_LOCK:
+        last = _STATS_MISS_SEEN.get(key, 0.0)
+        if now - last < 300.0:
+            return
+        _STATS_MISS_SEEN[key] = now
+    try:
+        logger.info(
+            "session-stats ok: session_id=%r turns=%s steps=%s",
+            str(result.get("session_id") or "")[:128],
+            result.get("turns"),
+            result.get("steps"),
+        )
+    except Exception:
+        pass
 
 
 _STATS_MISS_LOCK = threading.Lock()
