@@ -35,6 +35,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import logging
 import os
 import re
 import secrets
@@ -50,6 +51,7 @@ from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 router = APIRouter()
+logger = logging.getLogger("hermes.plugins.hermes_status_rail")
 
 PLUGIN_ID = "hermes-status-rail"
 _ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +70,29 @@ _FALLBACK = {
     "media_dir": "",
     "media_map": {},
     "state_file": "",
+    "show_context": True,
+    "show_session_stats": True,
+    "show_todos": True,
 }
+
+
+def _flag(cfg: dict, key: str) -> bool:
+    """Bool setting, forgiving: absent → True, strings parsed."""
+    value = cfg.get(key, True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
+def _version() -> str:
+    """plugin.yaml version — shown in the rail footer so a stale copy is visible."""
+    try:
+        for line in (_ROOT / "plugin.yaml").read_text(encoding="utf-8").splitlines():
+            if line.startswith("version:"):
+                return line.split(":", 1)[1].strip().strip("\"'")
+    except Exception:
+        pass
+    return ""
 
 _cache: dict = {"at": 0.0, "cfg": None}
 
@@ -213,6 +237,11 @@ def _ui(cfg: dict) -> dict:
         "avatar": avatar,
         "media": media,
         "set": set_info,
+        "show": {
+            "context": _flag(cfg, "show_context"),
+            "stats": _flag(cfg, "show_session_stats"),
+            "todos": _flag(cfg, "show_todos"),
+        },
     }
 
 
@@ -448,8 +477,15 @@ async def state():
     except Exception as exc:  # a broken file still needs to render as something
         data = {"state": "error", "task": f"state file unreadable: {exc}", "tasks": [], "history": [], "updated": ""}
     ui = _ui(cfg)
+    # state.json's ui block is written by the agent half (one turn behind); the
+    # settings the user just flipped must show up now, so overlay the fresh
+    # presentation keys while keeping the snapshot's own media/assets data.
+    raw_ui = data.get("ui")
+    merged: dict = dict(raw_ui) if isinstance(raw_ui, dict) else {}
+    merged.update({k: ui[k] for k in ("name", "tagline", "language", "avatar", "show") if k in ui})
+    data["ui"] = merged
     data.setdefault("display_name", ui["name"])
-    data.setdefault("ui", ui)
+    data["version"] = _version()
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
@@ -464,10 +500,42 @@ async def session_stats(session_id: str = Query(default="")):
     touching the live agent. `available: false` (never a 500) for a bad id, a
     missing store or an unknown session — the card simply hides the line.
     """
-    return JSONResponse(
-        await asyncio.to_thread(_session_stats, session_id),
-        headers={"Cache-Control": "no-store"},
-    )
+    result = await asyncio.to_thread(_session_stats, session_id)
+    if not result.get("available"):
+        _note_stats_miss(str(session_id or ""), str(result.get("reason") or ""))
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+_STATS_MISS_LOCK = threading.Lock()
+_STATS_MISS_SEEN: dict = {}
+
+
+def _note_stats_miss(session_id: str, reason: str) -> None:
+    """Log a miss once per (id, reason) every 5 minutes.
+
+    The rail polls this route every 5 s; without the dedupe a bad id would
+    flood the log. The first line is what tells an operator whether the client
+    sent a stored id (`local-…`) or a runtime id (8 hex) — the two cases look
+    identical in the UI (row hidden).
+    """
+    now = time.monotonic()
+    key = (session_id[:128], reason[:80])
+    with _STATS_MISS_LOCK:
+        last = _STATS_MISS_SEEN.get(key, 0.0)
+        if now - last < 300.0:
+            return
+        _STATS_MISS_SEEN[key] = now
+        if len(_STATS_MISS_SEEN) > 200:
+            for k in sorted(_STATS_MISS_SEEN, key=lambda k: _STATS_MISS_SEEN.get(k, 0.0))[:100]:
+                _STATS_MISS_SEEN.pop(k, None)
+    try:
+        logger.info(
+            "session-stats miss: session_id=%r reason=%s",
+            session_id[:128],
+            reason,
+        )
+    except Exception:
+        pass
 
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -1320,7 +1388,7 @@ def _todos_snapshot() -> dict:
         # plugin ships: it only exists where the profile has its own write path
         # (scripts/todo_ledger.py). No script → the UI never registers, so other
         # installs see no ledger surface at all.
-        "available": (_scripts_dir() / "todo_ledger.py").is_file(),
+        "available": _flag(_settings(), "show_todos") and (_scripts_dir() / "todo_ledger.py").is_file(),
         # Writing needs that same script; a profile that has the markdown but
         # lost the script gets a read-only page, never a 500.
         "writable": (_scripts_dir() / "todo_ledger.py").is_file(),

@@ -55,6 +55,9 @@ hermes plugins install lee1985-cn/hermes-status-rail --enable
 | `media_dir` | 空 | 放各状态视频/海报的目录（绝对路径，或相对插件目录）；留空 = 插件自带的 `assets/` |
 | `media_map` | `{}` | 单状态覆盖，例如 `{"thinking": {"video": "videos/thinking.mp4", "poster": "posters/thinking.jpg"}}` |
 | `state_file` | 空 | 快照文件路径；留空 = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
+| `show_context` | `true` | 上下文卡片（进度条 + 累计 tokens）；关掉整块隐藏 |
+| `show_session_stats` | `true` | 上下文卡片里的会话行（轮数 / 步数 / 时长）；还需要 profile 的会话库，探测不到自动隐藏 |
+| `show_todos` | `true` | 侧栏待办摘要与整页（仅当 profile 有 `scripts/todo_ledger.py`）；关掉即使有脚本也不注册入口 |
 
 ```bash
 hermes config set plugins.entries.hermes-status-rail.settings.display_name "Ada"

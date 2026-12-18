@@ -1,7 +1,7 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.8.1
+version: 0.8.2
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
@@ -60,3 +60,18 @@ config_schema:
     default: ""
     label: State file
     description: Where the snapshot is written. Empty = <hermes home>/plugin-data/hermes-status-rail/state.json
+  show_context:
+    type: bool
+    default: true
+    label: Context card
+    description: Show the context-window meter and cumulative tokens at the bottom of the rail. Turn off to hide the whole card.
+  show_session_stats:
+    type: bool
+    default: true
+    label: Session stats
+    description: Show the session row (turns / tool steps / elapsed) in the Context card. Needs the profile session store; hidden automatically when unavailable.
+  show_todos:
+    type: bool
+    default: true
+    label: Pending tasks
+    description: Register the pending-tasks page and sidebar entry where the profile ships scripts/todo_ledger.py. Off hides them even when the script exists.

@@ -5,5 +5,8 @@
   "avatar": "builtin",
   "media_dir": "",
   "media_map": {},
-  "state_file": ""
+  "state_file": "",
+  "show_context": true,
+  "show_session_stats": true,
+  "show_todos": true
 }

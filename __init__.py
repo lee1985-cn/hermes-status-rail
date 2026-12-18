@@ -53,6 +53,9 @@ _FALLBACK = {
     "media_dir": "",
     "media_map": {},
     "state_file": "",
+    "show_context": True,
+    "show_session_stats": True,
+    "show_todos": True,
 }
 _CFG: dict = dict(_FALLBACK)
 _LANG = "en"
@@ -294,6 +297,15 @@ def _set_media(set_id: str) -> dict:
     return out
 
 
+def _flag(key: str) -> bool:
+    """Bool setting with a forgiving reader: config values can arrive as
+    bool, "false"/"0"/"no", or be absent (→ True)."""
+    value = _CFG.get(key, True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
 def _ui() -> dict:
     """Presentation config the frontend needs (also served by /state)."""
     name = str(_CFG.get("display_name") or _FALLBACK["display_name"]).strip() or _FALLBACK["display_name"]
@@ -313,6 +325,13 @@ def _ui() -> dict:
         "assets_dir": _assets_dir_value(),
         "media": _set_media(look["id"]) if look else _media_map(),
         "set": set_info,
+        # Optional blocks the user can switch off. Missing = on (old backends
+        # and old settings must never hide a block by accident).
+        "show": {
+            "context": _flag("show_context"),
+            "stats": _flag("show_session_stats"),
+            "todos": _flag("show_todos"),
+        },
     }
 
 

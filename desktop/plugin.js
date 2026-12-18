@@ -1215,29 +1215,35 @@ function EmmaRail() {
   const [, setTick] = useState(0)
   const focused = useValue(host.state.focusedSessionId)
   const gateway = useValue(host.state.gateway)
-  // Older shells may not expose focusedUsage; the fallback atom keeps the card
-  // mounted (showing "—") instead of crashing the whole rail.
-  const usageAtom = (host && host.state && host.state.focusedUsage) || NO_USAGE
+  // Capability probe: shells without focusedUsage can't paint the meter, so the
+  // Context card is not offered at all there (instead of a permanently empty
+  // card). The fallback atom keeps the hook call order stable.
+  const hasUsage = Boolean(host && host.state && host.state.focusedUsage)
+  const usageAtom = (hasUsage && host.state.focusedUsage) || NO_USAGE
   const usage = useValue(usageAtom)
   // The session store keys rows by the STORED id (local-…); focusedSessionId is
   // the gateway's short runtime id (8 hex) and never matches a state.db row.
   const storedAtom = (host && host.state && host.state.focusedStoredSessionId) || NO_USAGE
   const focusedStored = useValue(storedAtom)
   const sid = focused || ''
-  const statsSid = focusedStored || sid
+  const storedSid = focusedStored || ''
 
   // Session counters (turns / tool steps / elapsed) for the Context card.
-  // Fetched from the plugin's own backend route, keyed to the focused session;
-  // a missing route (older backend) or unknown session simply hides the row.
+  // Fetched from the plugin's own backend route, keyed to the focused session's
+  // STORED id only — a shell without focusedStoredSessionId simply hides the
+  // row instead of firing a request that can never match a session row.
   const [stats, setStats] = useState(null)
+  const show = (data && data.ui && data.ui.show) || {}
+  const showContext = show.context !== false && hasUsage
+  const showStats = show.stats !== false
   useEffect(() => {
-    if (!statsSid) {
+    if (!storedSid || !showStats) {
       setStats(null)
       return
     }
     let alive = true
     const load = () => {
-      rest('/session-stats?session_id=' + encodeURIComponent(statsSid))
+      rest('/session-stats?session_id=' + encodeURIComponent(storedSid))
         .then(d => {
           if (alive) setStats(d && d.available ? d : null)
         })
@@ -1251,7 +1257,7 @@ function EmmaRail() {
       alive = false
       clearInterval(timer)
     }
-  }, [statsSid])
+  }, [storedSid, showStats])
 
   // Re-render every second so the TTL rules follow the clock.
   useEffect(() => {
@@ -1293,7 +1299,10 @@ function EmmaRail() {
   const busy = state === 'thinking' || state === 'working' || state === 'creating'
   const live = Boolean(data && data.live) && liveState !== 'idle'
 
-  const plan = data ? planFor(data, sid) : { tasks: [], at: '', own: true }
+  // tasks_by_session / tasks_owner are keyed by the STORED id (the hooks'
+  // session_id); matching on the runtime id made every plan look "borrowed"
+  // and age out after 10 minutes (overnight → no task card, no progress bar).
+  const plan = data ? planFor(data, storedSid || sid) : { tasks: [], at: '', own: true }
   const stateAge = data ? now - ts(data.updated) : 0
   const tasks = planVisible(plan, state, now, stateAge)
   const total = tasks.length
@@ -1607,11 +1616,13 @@ function EmmaRail() {
         ]
       }),
 
-      // Context / token meter — always on, bottom of the rail.
-      jsx(ContextCard, { usage, lang, stats }),
+      // Context / token meter — bottom of the rail, gated by the show switch
+      // and by the shell actually exposing focusedUsage.
+      showContext ? jsx(ContextCard, { usage, lang, stats: showStats ? stats : null }) : null,
 
       jsx('div', {
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-tertiary, #888)', textAlign: 'right' },
+        title: data && data.version ? `v${data.version}` : undefined,
         children: gateway === 'open' ? name : `gateway: ${gateway}`
       }),
 
@@ -1764,6 +1775,7 @@ function TodoSummary() {
   const [data] = useTodos(TODOS_POLL_MS)
   const ui = (railData && railData.ui) || DEFAULT_UI
   const lang = ui.language || detectLang()
+  if (ui.show && ui.show.todos === false) return null
   if (!data || data.ok === false || data.exists === false || data.available === false) return null
   const agentName = ui.name || DEFAULT_UI.name
   const s = data.summary || {}

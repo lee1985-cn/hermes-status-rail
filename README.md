@@ -68,6 +68,9 @@ Declared in `plugin.yaml` (`config_schema`), stored under
 | `media_dir` | *(empty)* | Folder with per-state videos/posters (absolute, or relative to the plugin) |
 | `media_map` | `{}` | Per-state override, e.g. `{"thinking": {"video": "videos/thinking.mp4"}}` |
 | `state_file` | *(empty)* | Snapshot path; empty = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
+| `show_context` | `true` | Context card (meter + cumulative tokens). Off hides the whole card |
+| `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable |
+| `show_todos` | `true` | Pending-tasks page + sidebar entry where `scripts/todo_ledger.py` exists. Off hides them even then |
 
 ```bash
 hermes config set plugins.entries.hermes-status-rail.settings.display_name "Ada"
