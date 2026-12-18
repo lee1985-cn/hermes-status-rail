@@ -278,7 +278,10 @@ function maybeDiag(ctx, data) {
       show: {
         context: show.context !== false,
         stats: show.stats !== false,
-        todos: show.todos !== false
+        todos: show.todos !== false,
+        preview: show.preview !== false,
+        plan: show.plan !== false,
+        history: show.history !== false
       }
     }
     const key = JSON.stringify(info)
@@ -1264,6 +1267,9 @@ function EmmaRail() {
   const show = (data && data.ui && data.ui.show) || {}
   const showContext = show.context !== false && hasUsage
   const showStats = show.stats !== false
+  const showPreview = show.preview !== false
+  const showPlan = show.plan !== false
+  const showHistory = show.history !== false
   useEffect(() => {
     if (!storedSid || !showStats) {
       setStats(null)
@@ -1474,7 +1480,7 @@ function EmmaRail() {
       }),
 
       // Preview: card-local only, never writes the state file.
-      jsxs('div', {
+      showPreview ? jsxs('div', {
         style: { flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: 4 },
         children: [
           jsx('div', {
@@ -1510,10 +1516,10 @@ function EmmaRail() {
             )
           })
         ]
-      }),
+      }) : null,
 
       // Task card
-      jsxs('div', {
+      showPlan ? jsxs('div', {
         style: {
           flex: '1 1 auto',
           minHeight: 90,
@@ -1608,12 +1614,12 @@ function EmmaRail() {
                 })
           })
         ]
-      }),
+      }) : null,
 
       jsx(TodoSummary, {}),
 
       // Recent actions
-      jsxs('div', {
+      showHistory ? jsxs('div', {
         style: { flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: 3 },
         children: [
           jsx('div', { style: { fontWeight: 600, marginBottom: 1 }, children: tr(lang, 'history.title') }),
@@ -1642,7 +1648,7 @@ function EmmaRail() {
               )
             : jsx('div', { style: { color: 'var(--ui-text-tertiary, #888)', fontSize: 11 }, children: tr(lang, 'history.empty') })
         ]
-      }),
+      }) : null,
 
       // Context / token meter — bottom of the rail, gated by the show switch
       // and by the shell actually exposing focusedUsage.

@@ -58,6 +58,9 @@ hermes plugins install lee1985-cn/hermes-status-rail --enable
 | `show_context` | `true` | 上下文卡片（进度条 + 累计 tokens）；关掉整块隐藏 |
 | `show_session_stats` | `true` | 上下文卡片里的会话行（轮数 / 步数 / 时长）；还需要 profile 的会话库，探测不到自动隐藏 |
 | `show_todos` | `true` | 侧栏待办摘要与整页（仅当 profile 有 `scripts/todo_ledger.py`）；关掉即使有脚本也不注册入口 |
+| `show_preview` | `true` | 预览状态那一行（待机 / 思考 / 干活 …），只预览卡片头像，不写状态文件 |
+| `show_plan` | `true` | 本轮任务卡片（任务列表 + 进度条） |
+| `show_history` | `true` | 最近动作列表（带时间戳的工具步骤） |
 
 ```bash
 hermes config set plugins.entries.hermes-status-rail.settings.display_name "Ada"

@@ -8,5 +8,8 @@
   "state_file": "",
   "show_context": true,
   "show_session_stats": true,
-  "show_todos": true
+  "show_todos": true,
+  "show_preview": true,
+  "show_plan": true,
+  "show_history": true
 }

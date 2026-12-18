@@ -491,7 +491,8 @@ class PresentationTests(RailTestCase):
         ui = agent._ui()
         self.assertEqual(set(ui), {"name", "tagline", "language", "avatar",
                                    "assets_dir", "media", "set", "show"})
-        self.assertEqual(ui["show"], {"context": True, "stats": True, "todos": True})
+        self.assertEqual(ui["show"], {"context": True, "stats": True, "todos": True,
+                                      "preview": True, "plan": True, "history": True})
         self.assertEqual(ui["name"], "Hermes")
         self.assertEqual(ui["avatar"], "builtin")
         self.assertIsNone(ui["set"])

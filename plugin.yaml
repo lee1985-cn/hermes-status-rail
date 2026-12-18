@@ -1,7 +1,7 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.8.4
+version: 0.8.5
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
@@ -75,3 +75,18 @@ config_schema:
     default: true
     label: Pending tasks
     description: Register the pending-tasks page and sidebar entry where the profile ships scripts/todo_ledger.py. Off hides them even when the script exists.
+  show_preview:
+    type: bool
+    default: true
+    label: State preview
+    description: Show the state-preview row (idle / thinking / working …) that previews the avatar without writing the state file.
+  show_plan:
+    type: bool
+    default: true
+    label: Task card
+    description: Show the current turn's task list with the progress bar.
+  show_history:
+    type: bool
+    default: true
+    label: Recent actions
+    description: Show the recent-actions list (last tool steps with timestamps).

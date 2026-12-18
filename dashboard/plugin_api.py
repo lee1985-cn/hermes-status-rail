@@ -73,6 +73,9 @@ _FALLBACK = {
     "show_context": True,
     "show_session_stats": True,
     "show_todos": True,
+    "show_preview": True,
+    "show_plan": True,
+    "show_history": True,
 }
 
 
@@ -241,6 +244,9 @@ def _ui(cfg: dict) -> dict:
             "context": _flag(cfg, "show_context"),
             "stats": _flag(cfg, "show_session_stats"),
             "todos": _flag(cfg, "show_todos"),
+            "preview": _flag(cfg, "show_preview"),
+            "plan": _flag(cfg, "show_plan"),
+            "history": _flag(cfg, "show_history"),
         },
     }
 

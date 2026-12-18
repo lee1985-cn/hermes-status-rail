@@ -71,6 +71,9 @@ Declared in `plugin.yaml` (`config_schema`), stored under
 | `show_context` | `true` | Context card (meter + cumulative tokens). Off hides the whole card |
 | `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable |
 | `show_todos` | `true` | Pending-tasks page + sidebar entry where `scripts/todo_ledger.py` exists. Off hides them even then |
+| `show_preview` | `true` | State-preview row (idle / thinking / working …) — previews the avatar without writing the state file |
+| `show_plan` | `true` | Task card: the current turn's task list and its progress bar |
+| `show_history` | `true` | Recent-actions list (last tool steps with timestamps) |
 
 ```bash
 hermes config set plugins.entries.hermes-status-rail.settings.display_name "Ada"
