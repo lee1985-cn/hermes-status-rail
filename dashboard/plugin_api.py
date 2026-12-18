@@ -529,6 +529,38 @@ def _note_stats_hit(result: dict) -> None:
         pass
 
 
+@router.post("/diag")
+async def diag(body: dict = Body(default=None)):
+    """Client capability report — one deduped log line per client shape.
+
+    The desktop half posts what its shell actually exposes (plugin version,
+    whether the shell has focusedStoredSessionId / focusedUsage, the id prefix
+    it would query). This is how a hidden optional block is told apart from a
+    stale loaded plugin copy without guessing from the UI.
+    """
+    info = body if isinstance(body, dict) else {}
+    shape = {
+        "version": str(info.get("version") or "")[:24],
+        "has_stored": bool(info.get("has_stored")),
+        "has_usage": bool(info.get("has_usage")),
+        "stored_prefix": str(info.get("stored_prefix") or "")[:24],
+        "show": info.get("show") if isinstance(info.get("show"), dict) else {},
+    }
+    key = ("diag", repr(sorted(shape.items())))
+    now = time.monotonic()
+    with _STATS_MISS_LOCK:
+        last = _STATS_MISS_SEEN.get(key, 0.0)
+        fresh = now - last >= 300.0
+        if fresh:
+            _STATS_MISS_SEEN[key] = now
+    if fresh:
+        try:
+            logger.info("client diag: %s", shape)
+        except Exception:
+            pass
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
 _STATS_MISS_LOCK = threading.Lock()
 _STATS_MISS_SEEN: dict = {}
 

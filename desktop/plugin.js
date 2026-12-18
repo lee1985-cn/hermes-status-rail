@@ -260,6 +260,34 @@ const rest = (path, opts) => {
   return Promise.resolve(REST(path, opts))
 }
 
+// Capability report to our own backend (deduped + logged there): one line per
+// (plugin version, shell atoms, stored id, switches) so a hidden optional block
+// can be told apart from a stale loaded plugin copy from the log alone.
+let DIAG_KEY = ''
+function maybeDiag(ctx, data) {
+  try {
+    const storedAtomNow = host && host.state && host.state.focusedStoredSessionId
+    const stored =
+      storedAtomNow && typeof storedAtomNow.get === 'function' ? storedAtomNow.get() : null
+    const show = (data && data.ui && data.ui.show) || {}
+    const info = {
+      version: (data && data.version) || '',
+      has_stored: Boolean(storedAtomNow),
+      has_usage: Boolean(host && host.state && host.state.focusedUsage),
+      stored_prefix: stored ? String(stored).slice(0, 16) : '',
+      show: {
+        context: show.context !== false,
+        stats: show.stats !== false,
+        todos: show.todos !== false
+      }
+    }
+    const key = JSON.stringify(info)
+    if (key === DIAG_KEY) return
+    DIAG_KEY = key
+    Promise.resolve(ctx.rest('/diag', { method: 'POST', body: info })).catch(() => {})
+  } catch (e) {}
+}
+
 const ts = v => {
   const t = Date.parse(v || '')
   return Number.isFinite(t) ? t : 0
@@ -2340,6 +2368,7 @@ export default {
       if (!next || typeof next !== 'object') return
       $rail.set(next)
       if (next.ui && next.ui.name) setTitle(next.ui.name)
+      maybeDiag(ctx, next)
     }
     const pull = () => {
       Promise.resolve(ctx.rest('/state'))
