@@ -2303,6 +2303,20 @@ export default {
       }
     })()
 
+    // The redesign (portal) shell keeps ONE consolidated right-hand side
+    // panel: Overview pinned first, Files/Review/Terminal and plugin panes as
+    // its tabs. Below the wide breakpoint that panel is a sheet whose tab strip
+    // only lists the zone's collapsible panes — so a rail docked into its own
+    // column (the classic right sidebar) never shows on a phone. Dock into the
+    // Overview zone there, and keep the classic right sidebar otherwise.
+    const inPortalShell = () => {
+      try {
+        return document.documentElement.dataset.shell === 'portal'
+      } catch (e) {
+        return false
+      }
+    }
+
     // Pane tab shows the configured display name. The cached name paints right
     // on the first frame; /state (or /config, where it exists) then refreshes it.
     let paneTitle = ''
@@ -2321,7 +2335,17 @@ export default {
         // sash width) must not stretch it across half the window.
         data: {
           placement: 'right',
-          dock: { pane: 'workspace', pos: 'right' },
+          // Collapsible like the core right-side panes (Overview / Files /
+          // Review): below the wide breakpoint the pane leaves the grid and
+          // joins the right side panel's sheet, so its tab stays reachable on
+          // a phone. Without this flag the rail is unreachable there.
+          collapsible: true,
+          // Portal: stack into the Overview panel zone (enforce heals layouts
+          // that already parked the rail in its own column). Classic: the
+          // classic right sidebar, docked beside the workspace.
+          dock: inPortalShell()
+            ? { pane: 'portal-overview', pos: 'center', enforce: true }
+            : { pane: 'workspace', pos: 'right' },
           width: '280px',
           minWidth: '220px',
           maxWidth: '360px',

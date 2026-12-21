@@ -192,6 +192,16 @@ two SELECTs (the session row and its user-message count). When the ledger integr
 chat card over the network, writing its `.todo-*.json` state files next to the ledger — runs with the
 plugin host's permissions.
 
+### Where the rail lives
+
+- **Redesign shell (default):** the rail is a tab of the consolidated right-hand side panel, beside
+  Overview / Files / Review / Terminal. It docks into the Overview zone (enforced at boot, so an
+  older layout that parked the rail in its own column is healed).
+- **Phones and narrow windows:** below the wide breakpoint that side panel becomes a sheet, and the
+  sheet's tab strip mirrors the zone — Overview and the rail are both tabs there, so the rail is
+  reachable on a phone by opening the right side panel and tapping its tab.
+- **Classic shell:** the classic right sidebar, docked beside the workspace.
+
 ### When the task card shows
 
 - The card prefers **this session's own plan** (`tasks_by_session[current session]`), so it follows you when you switch sessions.

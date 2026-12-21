@@ -154,6 +154,14 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 `GET /api/plugins/hermes-status-rail/state` 作为兜底。`GET /config` 返回解析后的设置，`GET /health` 报告状态文件和素材目录，
 `GET /assets/<path>` 带越界拦截地提供素材。
 
+### 栏位在哪
+
+- **新版（redesign）壳（默认）**：这条栏是右侧统一侧面板的一个标签，和 Overview / Files / Review / Terminal 并列。
+  它停靠在 Overview 所在的分组里（启动时强制归位，所以旧布局里被单独摆成一列的情况会自动修好）。
+- **手机和窄窗口**：宽度低于 wide 断点时，右侧面板变成一张 sheet，sheet 顶部的标签条照搬该分组的标签——
+  Overview 和这条栏都在里面；手机上打开右侧栏再点一下标签就能看到。
+- **经典（classic）壳**：经典右栏，停在工作区旁边。
+
 ### 任务卡什么时候显示
 
 - 优先显示**当前会话自己**的任务卡（`tasks_by_session[当前会话]`），切会话就跟着换。
