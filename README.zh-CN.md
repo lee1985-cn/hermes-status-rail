@@ -2,7 +2,7 @@
 
 给 [Hermes Agent](https://hermes-agent.nousresearch.com) 加一条**右侧常驻状态栏**：一个形象、一个实时状态
 （思考 / 干活 / 创作 / 里程碑 / 完成）、一张由 agent 的 `todo_list` 驱动的**本轮任务卡**、一小段最近动作，
-以及一张显示上下文占用和本会话累计 tokens 的**上下文卡片**。
+以及一张显示上下文占用、本会话累计 tokens 和压缩次数的**上下文卡片**。
 同一个插件包同时服务 **桌面 App** 和**浏览器 Webapp（:9120）**。
 
 **[在 Hermes Desktop 里安装](hermes://plugin/install?repo=lee1985-cn/hermes-status-rail&enable=1)**
@@ -19,7 +19,7 @@ hermes://plugin/install?repo=lee1985-cn/hermes-status-rail&enable=1
 静态帧见 [docs/screenshot.webp](docs/screenshot.webp)，2:1 宣传横幅见 [docs/banner.webp](docs/banner.webp)。
 
 **你能得到什么**：一个会跟着 agent 状态变的形象、一张由 `todo_list` 驱动的本轮任务卡、最近几条动作记录，
-以及一张上下文卡片（上下文窗口占用 + 本会话累计 tokens）——
+以及一张上下文卡片（上下文窗口占用 + 本会话累计 tokens + 压缩次数）——
 在桌面 App 和浏览器 Webapp 的右侧栏里。可见的东西都是设置项；默认零素材（形象用代码画），包里不含任何个人东西。
 
 ## 安装
@@ -56,7 +56,7 @@ hermes plugins install lee1985-cn/hermes-status-rail --enable
 | `media_dir` | 空 | 放各状态视频/海报的目录（绝对路径，或相对插件目录）；留空 = 插件自带的 `assets/` |
 | `media_map` | `{}` | 单状态覆盖，例如 `{"thinking": {"video": "videos/thinking.mp4", "poster": "posters/thinking.jpg"}}` |
 | `state_file` | 空 | 快照文件路径；留空 = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
-| `show_context` | `true` | 上下文卡片（进度条 + 累计 tokens）；关掉整块隐藏 |
+| `show_context` | `true` | 上下文卡片（进度条 + 累计 tokens + 压缩次数）；关掉整块隐藏 |
 | `show_session_stats` | `true` | 上下文卡片里的会话行（轮数 / 步数 / 时长）；还需要 profile 的会话库，探测不到自动隐藏 |
 | `show_todos` | `true` | 侧栏待办摘要与整页（仅当 profile 有 `scripts/todo_ledger.py`）；关掉即使有脚本也不注册入口 |
 | `show_preview` | `true` | 预览状态那一行（待机 / 思考 / 干活 …），只预览卡片头像，不写状态文件 |
@@ -137,7 +137,7 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 | 部分 | 文件 | 跑在哪 | 干什么 |
 |---|---|---|---|
 | agent 部分 | `__init__.py` | Hermes 网关（Python） | 监听生命周期钩子，把状态写成一份 JSON 快照 |
-| 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、台账块、最近动作、上下文卡片——外加「待办台账」整页 |
+| 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、台账块、上下文卡片、最近动作卡片——外加「待办台账」整页 |
 | 接口部分 | `dashboard/plugin_api.py` | 网关的 Web 服务 | 把 `/state`、`/config`、`/session-stats`、头像素材和可选的 `/todos` 台账接口提供给界面 |
 
 三者在「一份 JSON 文件 + 一个小 HTTP 接口」处对接——界面读不了磁盘也看不到钩子，agent 又不会画画，
@@ -180,12 +180,15 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 
 ### 上下文卡片
 
-栏底部常驻的一张卡片，数据直接来自桌面宿主的 `host.state.focusedUsage`——和自带状态栏的上下文
+栏下部常驻的一张卡片（在最近动作卡片上面），数据直接来自桌面宿主的 `host.state.focusedUsage`——和自带状态栏的上下文
 进度条读的是同一份实时 usage，不额外发 RPC、不轮询：
 
 - **当前上下文** —— `context_used / context_max`（当前提示词压力 / 模型窗口）；后端标为估算时前面带 `~`。
 - **占用进度条** —— 四舍五入的百分比；75% 以下蓝色，75% 起橙色，90% 起红色。
 - **本会话累计** —— 这个会话累计 tokens（输入 + 缓存读写 + 输出）。
+- **压缩次数** —— 本会话已发生的上下文压缩次数（如 `压缩 3 次`），同样来自 `usage.compressions`，
+  和桌面顶栏自带的 context-usage 面板显示的是同一个数；和「本会话累计」同一行、靠右显示。
+  旧壳的 usage 没有这个字段、或会话被空闲驱逐后，这一项自动隐藏，不画假 0。
 - **会话一行** —— `轮数 · 步数 · 时长`（如 `3 轮 · 137 步 · 25m`），由插件自己的
   `/session-stats` 接口从 profile 的会话库（`state.db`）读出：轮 = 用户消息数、步 = 工具调用数、
   时长在会话进行中实时走表，会话结束后停在 `ended_at`。新草稿还没有会话记录、或旧后端没有这个

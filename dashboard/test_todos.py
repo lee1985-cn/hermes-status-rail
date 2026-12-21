@@ -152,6 +152,18 @@ def apply_action(tid, action):
         lines[idx] = "| " + " | ".join(cells) + " |"
         _write(lines)
         return f"⏰ {tid} 已标推迟（{_today()}）：{cells[1]}"
+    if action == "drop":
+        lines = _read()
+        hit = _find(lines, tid)
+        if hit is None:
+            return f"台账里找不到 `{tid}`（可能已经结案/删除了）"
+        idx, cells = hit
+        raw = lines.pop(idx)
+        stack = _undo_load()
+        stack.append({"tid": tid, "raw": raw, "entry": "", "index": idx, "kind": "drop"})
+        _undo_save(stack)
+        _write(lines)
+        return f"🗑 {tid} 已删除：{cells[1]}"
     if action == "undo":
         stack = _undo_load()
         if not stack:
@@ -324,6 +336,22 @@ class TodoApiTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         ids = [item["id"] for item in body["open"]]
         self.assertIn("T11", ids)
+        self.assertEqual(body["summary"]["total"], 10)
+
+    def test_drop_removes_the_row_and_undo_restores_it(self) -> None:
+        # `drop` is the ledger's "nothing was done, just remove it" action —
+        # the API allowlist must let it through instead of 400-ing.
+        body = self.client.post(f"{BASE}/todos/T20/action", json={"action": "drop"}).json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["action"], "drop")
+        ids = [item["id"] for item in body["open"]]
+        self.assertNotIn("T20", ids)
+        self.assertEqual(body["summary"]["total"], 9)
+        self.assertEqual(body["closed_total"], 2)
+        # Reversible: the same undo stack puts the row back.
+        body = self.client.post(f"{BASE}/todos/T20/action", json={"action": "undo"}).json()
+        self.assertTrue(body["ok"])
+        self.assertIn("T20", [item["id"] for item in body["open"]])
         self.assertEqual(body["summary"]["total"], 10)
 
     def test_detail_does_not_mutate(self) -> None:

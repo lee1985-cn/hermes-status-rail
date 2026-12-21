@@ -21,7 +21,7 @@ Mounted at /api/plugins/hermes-status-rail/:
   DELETE /sets/{set_id}/media/{state}  delete state video or poster
   GET /media/{set_id}/{state}    serve state video or poster from a set
   GET /todos                     pending-task ledger: rows + summary (read-only)
-  POST /todos/{tid}/action       done / postpone / undo / detail — via todo_ledger
+  POST /todos/{tid}/action       done / postpone / drop / undo / detail — via todo_ledger
   POST /todos                    add a ledger row — via todo_ledger
 
 Settings come from plugin.yaml `config_schema` via config.yaml
@@ -971,7 +971,7 @@ _TODO_CLOSED = re.compile(r"^- ✅ (\d\d-\d\d) (T\d+) (.*)$")
 _TODO_DECIDED = re.compile(r"[✅☑✔]|已拍板|已结案|已完成")
 _TID_RE = re.compile(r"^T\d{2,}$")
 
-_TODO_ACTIONS = ("done", "postpone", "undo", "detail")
+_TODO_ACTIONS = ("done", "postpone", "drop", "undo", "detail")
 _TODO_WARN_DAYS = 7
 _TODO_CLOSED_LIMIT = 8
 
@@ -1604,7 +1604,7 @@ def _ledger_add(title: str, who: str, state: str, next_: str) -> dict:
 
 @router.post("/todos/{tid}/action")
 async def todo_action(tid: str, payload: dict | None = Body(default=None)):
-    """Apply one ledger action (done / postpone / undo / detail)."""
+    """Apply one ledger action (done / postpone / drop / undo / detail)."""
     action = str((payload or {}).get("action") or "").strip()
     if action not in _TODO_ACTIONS:
         raise HTTPException(status_code=400, detail=f"action must be one of {_TODO_ACTIONS}")
