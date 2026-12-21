@@ -316,3 +316,36 @@ test('Context card shows the host compaction count and hides it when the field i
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 2 })
   assert.match(contextCard(paneCalls), /2 compactions\b/)
 })
+
+test('rail order: Context card sits above the Recent actions card, both in card chrome', async () => {
+  const { dir, paneCalls, intervals, state } = await loadPlugin({ shell: 'portal' })
+  const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
+  sdk.host.state.focusedUsage = sdk.atom({ context_used: 900, context_max: 1000, total: 150000, compressions: 1 })
+  const now = new Date().toISOString()
+  state.rest = path =>
+    Promise.resolve(
+      path === '/state'
+        ? {
+            updated: now,
+            state: 'working',
+            history: [{ at: now, t: 'read_file' }],
+            ui: { name: '艾玛', language: 'zh' }
+          }
+        : { available: false }
+    )
+  intervals[0]()
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const rail = paneCalls.at(-1).render()
+  const root = rail.type(rail.props)
+  const children = root.props.children
+  const contextIndex = children.findIndex(node => node && typeof node.type === 'function' && node.type.name === 'ContextCard')
+  const historyIndex = children.findIndex(node => node && node.props && treeText(node.props.children).includes('最近动作'))
+  assert.ok(contextIndex >= 0, 'Context card renders')
+  assert.ok(historyIndex >= 0, 'Recent actions card renders')
+  assert.ok(contextIndex < historyIndex, 'Context card comes before Recent actions')
+  const style = children[historyIndex].props.style
+  assert.equal(style.borderRadius, 10)
+  assert.match(String(style.border), /^1px solid /)
+  assert.equal(style.padding, 10)
+})

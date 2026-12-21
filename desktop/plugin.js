@@ -1658,9 +1658,24 @@ function EmmaRail() {
 
       jsx(TodoSummary, {}),
 
-      // Recent actions
+      // Context / token meter — below the task / ledger cards, gated by the
+      // show switch and by the shell actually exposing focusedUsage.
+      showContext ? jsx(ContextCard, { usage, lang, stats: showStats && stats && stats.session_id === storedSid ? stats : null }) : null,
+
+      // Recent actions — bottom of the rail, in the same card chrome as the
+      // task / ledger / context cards (a borderless block between bordered
+      // cards read as a floating interruption).
       showHistory ? jsxs('div', {
-        style: { flex: '0 0 auto', display: 'flex', flexDirection: 'column', gap: 3 },
+        style: {
+          flex: '0 0 auto',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 3,
+          padding: 10,
+          borderRadius: 10,
+          border: '1px solid var(--ui-border, rgba(127,127,127,0.25))',
+          background: 'var(--ui-surface-1, rgba(127,127,127,0.06))'
+        },
         children: [
           jsx('div', { style: { fontWeight: 600, marginBottom: 1 }, children: tr(lang, 'history.title') }),
           history.length
@@ -1689,10 +1704,6 @@ function EmmaRail() {
             : jsx('div', { style: { color: 'var(--ui-text-tertiary, #888)', fontSize: 11 }, children: tr(lang, 'history.empty') })
         ]
       }) : null,
-
-      // Context / token meter — bottom of the rail, gated by the show switch
-      // and by the shell actually exposing focusedUsage.
-      showContext ? jsx(ContextCard, { usage, lang, stats: showStats && stats && stats.session_id === storedSid ? stats : null }) : null,
 
       jsx('div', {
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-tertiary, #888)', textAlign: 'right' },

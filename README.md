@@ -160,7 +160,7 @@ hacking on the plugin:
 | Part | File | Runs in | Does |
 |---|---|---|---|
 | Agent side | `__init__.py` | the Hermes gateway (Python) | listens to lifecycle hooks and writes one JSON snapshot |
-| UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, ledger block, history, Context meter — plus the Pending tasks page |
+| UI side | `desktop/plugin.js` | the app / browser (JavaScript) | draws the rail: avatar, state, task card, ledger block, Context card, Recent actions card — plus the Pending tasks page |
 | API side | `dashboard/plugin_api.py` | the gateway's web server | serves `/state`, `/config`, `/session-stats`, the avatar media and the optional `/todos` ledger routes to the UI |
 
 They meet at a JSON file plus a small HTTP API — the UI cannot read the disk or see hooks, and the agent
@@ -218,7 +218,7 @@ plugin host's permissions.
 
 ### The Context card
 
-A permanent card at the bottom of the rail, read straight from the desktop host's
+A permanent card near the bottom of the rail (above the Recent actions card), read straight from the desktop host's
 `host.state.focusedUsage` — the same live usage payload the built-in status-bar gauge uses, so it costs
 no RPC and no polling:
 

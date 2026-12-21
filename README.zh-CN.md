@@ -137,7 +137,7 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 | 部分 | 文件 | 跑在哪 | 干什么 |
 |---|---|---|---|
 | agent 部分 | `__init__.py` | Hermes 网关（Python） | 监听生命周期钩子，把状态写成一份 JSON 快照 |
-| 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、台账块、最近动作、上下文卡片——外加「待办台账」整页 |
+| 界面部分 | `desktop/plugin.js` | 桌面 App / 浏览器（JavaScript） | 画那条栏：形象、状态、任务卡、台账块、上下文卡片、最近动作卡片——外加「待办台账」整页 |
 | 接口部分 | `dashboard/plugin_api.py` | 网关的 Web 服务 | 把 `/state`、`/config`、`/session-stats`、头像素材和可选的 `/todos` 台账接口提供给界面 |
 
 三者在「一份 JSON 文件 + 一个小 HTTP 接口」处对接——界面读不了磁盘也看不到钩子，agent 又不会画画，
@@ -180,7 +180,7 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 
 ### 上下文卡片
 
-栏底部常驻的一张卡片，数据直接来自桌面宿主的 `host.state.focusedUsage`——和自带状态栏的上下文
+栏下部常驻的一张卡片（在最近动作卡片上面），数据直接来自桌面宿主的 `host.state.focusedUsage`——和自带状态栏的上下文
 进度条读的是同一份实时 usage，不额外发 RPC、不轮询：
 
 - **当前上下文** —— `context_used / context_max`（当前提示词压力 / 模型窗口）；后端标为估算时前面带 `~`。
