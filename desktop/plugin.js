@@ -24,6 +24,7 @@ const $rail = atom(null)
 // The pane's chrome follows the shell; one observer per module instance, torn
 // down on dispose so a reloaded plugin never leaves a second watcher behind.
 let shellObserver = null
+let activeDispose = null
 
 const COLORS = {
   idle: '#4a9eff',
@@ -2331,76 +2332,109 @@ export default {
     // non-collapsible (a classic compact window would hide it with no way back).
     let paneTitle = ''
     let lastPortal = null
+    let observer = null
+    // A second register() on the same module instance replaces the first:
+    // stop the old watcher and mark the old closure disposed before setting up.
+    if (activeDispose) {
+      try {
+        activeDispose()
+      } catch (e) {}
+      activeDispose = null
+    }
+    const stop = () => {
+      if (disposed) return
+      disposed = true
+      if (observer) {
+        try {
+          observer.disconnect()
+        } catch (e) {}
+        if (shellObserver === observer) shellObserver = null
+      }
+    }
+    cleanup = () => {
+      stop()
+      if (activeDispose === cleanup) activeDispose = null
+    }
+    activeDispose = cleanup
+    if (typeof ctx.onDispose === 'function') ctx.onDispose(cleanup)
+
     const syncPane = raw => {
       if (disposed) return
       const name = String(raw || '').trim()
       const next = name || paneTitle
       const portal = inPortalShell()
       if (!next || (next === paneTitle && portal === lastPortal)) return
+      // Same-id re-register replaces in place — the supported refresh path.
+      try {
+        ctx.register({
+          id: 'pane',
+          area: 'panes',
+          title: next,
+          // width + clamps, like the core sidebars declare: the rail is a narrow
+          // column by design, so a wide pane (a shared side panel, or a stored
+          // sash width) must not stretch it across half the window.
+          data: {
+            placement: 'right',
+            // Portal only: below the wide breakpoint the side panel is a sheet
+            // whose tab strip lists just the zone's collapsible panes — without
+            // this flag the rail is unreachable on a phone. Classic keeps the
+            // classic placement (stays in the grid, not collapsible).
+            collapsible: portal,
+            // Portal: stack into the Overview panel zone (enforce re-homes a
+            // layout that parked the rail in its own column). Classic: the
+            // classic right sidebar, docked beside the workspace.
+            dock: portal
+              ? { pane: 'portal-overview', pos: 'center', enforce: true }
+              : { pane: 'workspace', pos: 'right' },
+            // Standing chrome tab, not a closable one, in both shells: a
+            // hide-only tab keeps its Show/Hide row in the zone menu and stays
+            // out of every close verb ("Close others / to the right"), which
+            // would otherwise disable this single-pane plugin. Classic can hide
+            // the tab too, just not close it. Never `uncloseable` — that flag
+            // marks the chat workspace anchor and would hijack collapse/close
+            // handoff.
+            hideOnly: true,
+            width: '280px',
+            minWidth: '220px',
+            maxWidth: '360px',
+            // Tab-strip lead icon (the rail's own glyph), not a close button —
+            // the tab is hide-only, so the strip never draws a hover ✕ on it.
+            tabLead: () => jsx(RailIcon, {})
+          },
+          render: () => jsx(EmmaRail, {})
+        })
+      } catch (e) {
+        // Commit nothing: the next /state poll or shell mutation retries, so a
+        // failed register never leaves the pane stuck on stale chrome.
+        return
+      }
       if (next !== paneTitle) {
         paneTitle = next
         cacheName(next)
       }
       lastPortal = portal
-      // Same-id re-register replaces in place — the supported refresh path.
-      ctx.register({
-        id: 'pane',
-        area: 'panes',
-        title: paneTitle,
-        // width + clamps, like the core sidebars declare: the rail is a narrow
-        // column by design, so a wide pane (a shared side panel, or a stored
-        // sash width) must not stretch it across half the window.
-        data: {
-          placement: 'right',
-          // Portal only: below the wide breakpoint the side panel is a sheet
-          // whose tab strip lists just the zone's collapsible panes — without
-          // this flag the rail is unreachable on a phone. Classic keeps the
-          // pre-0.8.7 behaviour (stays in the grid, never hidden-only).
-          collapsible: portal,
-          // Portal: stack into the Overview panel zone (enforce re-homes a
-          // layout that parked the rail in its own column). Classic: the
-          // classic right sidebar, docked beside the workspace.
-          dock: portal
-            ? { pane: 'portal-overview', pos: 'center', enforce: true }
-            : { pane: 'workspace', pos: 'right' },
-          // Standing chrome tab, not a closable one: a hide-only tab keeps its
-          // Show/Hide row in the zone menu and stays out of every close verb
-          // ("Close others / to the right"), which would otherwise disable this
-          // single-pane plugin. Never `uncloseable` — that flag marks the chat
-          // workspace anchor and would hijack collapse/close handoff.
-          hideOnly: true,
-          width: '280px',
-          minWidth: '220px',
-          maxWidth: '360px',
-          // Tab-strip lead icon (the rail's own glyph), not a close button —
-          // the tab is hide-only, so the strip never draws a hover ✕ on it.
-          tabLead: () => jsx(RailIcon, {})
-        },
-        render: () => jsx(EmmaRail, {})
-      })
     }
     const setTitle = raw => syncPane(raw)
-    setTitle((typeof cachedName === 'string' && cachedName.trim()) || tr(detectLang(), 'pane.title'))
-    // A shell switch — or a data-shell attribute written after register() —
-    // changes the dock without any title change, so watch the attribute.
+    // Install the watcher before the first sync so a data-shell change that
+    // lands between register() and the first setTitle is still observed.
     if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
+      if (shellObserver) {
+        try {
+          shellObserver.disconnect()
+        } catch (e) {}
+        shellObserver = null
+      }
       try {
-        if (shellObserver) shellObserver.disconnect()
-        const observer = new MutationObserver(() => {
+        observer = new MutationObserver(() => {
           if (!disposed && shellObserver === observer) syncPane(paneTitle)
         })
-        shellObserver = observer
         observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-shell'] })
-        cleanup = () => {
-          disposed = true
-          if (shellObserver === observer) {
-            observer.disconnect()
-            shellObserver = null
-          }
-        }
-        if (typeof ctx.onDispose === 'function') ctx.onDispose(cleanup)
-      } catch (e) {}
+        shellObserver = observer
+      } catch (e) {
+        observer = null
+      }
     }
+    setTitle((typeof cachedName === 'string' && cachedName.trim()) || tr(detectLang(), 'pane.title'))
 
     ctx.register({
       id: 'chip',
@@ -2447,7 +2481,9 @@ export default {
     const apply = (next, opts) => {
       if (!next || typeof next !== 'object') return
       $rail.set(next)
-      if (next.ui && next.ui.name) setTitle(next.ui.name)
+      // Always retry with the current name (a blank name keeps the last one):
+      // a pane register that failed on a previous frame gets another chance.
+      setTitle((next.ui && next.ui.name) || paneTitle)
       if (opts && opts.diag) maybeDiag(ctx, next)
     }
     const pull = () => {

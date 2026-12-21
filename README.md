@@ -206,6 +206,8 @@ plugin host's permissions.
 - **Classic shell:** the classic right sidebar beside the workspace, never collapsed into a narrow
   sheet. Switching from the redesign shell to `?shell=classic` keeps the shared layout store, so the
   rail may stay in the tool-tab zone — run Reset layout once to get the standalone right column back.
+  In both shells the tab is hide-only: it gets Show/Hide in the zone menu and is excluded from the
+  close verbs (Close others / Close to the right), so it can be hidden but not closed.
 
 ### When the task card shows
 
