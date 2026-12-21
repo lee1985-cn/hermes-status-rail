@@ -1,0 +1,180 @@
+// Offline regression test for the desktop half's shell-dependent pane chrome
+// (0.8.8): `collapsible` / `dock` follow the shell, a late or runtime
+// `data-shell` change re-registers the pane, and a classic shell never marks
+// the pane collapsible. Pure Node — no browser, no gateway: the three bare
+// imports of desktop/plugin.js are rewritten to local stubs in a temp dir.
+//
+// Run: node --test tests/desktop_shell.test.mjs
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const PLUGIN_SRC = fileURLToPath(new URL('../desktop/plugin.js', import.meta.url))
+
+const tempDirs = []
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+})
+
+let loadCount = 0
+
+/** Load desktop/plugin.js against stub modules, with a fake DOM shell + ctx. */
+async function loadPlugin({ shell, cachedName = '艾玛' } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'rail-shell-test-'))
+  tempDirs.push(dir)
+  writeFileSync(join(dir, 'sdk-stub.mjs'), `
+    const mkAtom = value => {
+      let current = value
+      const listeners = new Set()
+      return {
+        get: () => current,
+        set: next => { current = next; listeners.forEach(fn => fn(current)) },
+        listen: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+        subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) }
+      }
+    }
+    export const atom = mkAtom
+    export const useValue = sub => (sub && typeof sub.get === 'function' ? sub.get() : null)
+    export const haptic = () => {}
+    export const host = { state: {}, onEvent: () => () => {} }
+    export const ROUTES_AREA = 'routes'
+    export const SIDEBAR_NAV_AREA = 'sidebar.nav'
+  `)
+  writeFileSync(join(dir, 'react-stub.mjs'), `
+    export const useEffect = () => {}
+    export const useRef = value => ({ current: value })
+    export const useState = value => [value, () => {}]
+  `)
+  writeFileSync(join(dir, 'jsx-stub.mjs'), `
+    export const jsx = (type, props) => ({ type, props })
+    export const jsxs = (type, props) => ({ type, props })
+  `)
+  const source = readFileSync(PLUGIN_SRC, 'utf8')
+    .replace("from '@hermes/plugin-sdk'", "from './sdk-stub.mjs'")
+    .replace("from 'react'", "from './react-stub.mjs'")
+    .replace("from 'react/jsx-runtime'", "from './jsx-stub.mjs'")
+  const entry = join(dir, 'plugin.mjs')
+  writeFileSync(entry, source)
+
+  const observers = []
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb; this.target = null; this.options = null; this.disconnected = false; observers.push(this) }
+    observe(target, options) { this.target = target; this.options = options }
+    disconnect() { this.disconnected = true }
+  }
+  if (shell === undefined) {
+    delete globalThis.document
+  } else {
+    globalThis.document = { documentElement: { dataset: shell === null ? {} : { shell } } }
+  }
+
+  const mod = await import(`${pathToFileURL(entry).href}?v=${++loadCount}`)
+  const paneCalls = []
+  const disposers = []
+  const intervals = []
+  const state = { rest: () => Promise.resolve({ available: false }) }
+  const ctx = {
+    storage: { get: () => cachedName, set: () => {} },
+    register: c => {
+      if (c && c.id === 'pane') paneCalls.push(c)
+      return () => {}
+    },
+    setInterval: fn => { intervals.push(fn); return intervals.length },
+    onEvent: () => () => {},
+    onDispose: fn => { disposers.push(fn) },
+    rest: path => state.rest(path),
+    i18n: { register: () => {}, t: k => k }
+  }
+  const result = await mod.default.register(ctx)
+  return { paneCalls, observers, disposers, intervals, state, result }
+}
+
+const paneData = call => call.data
+
+test('portal shell: collapsible + docked into the Overview zone', async () => {
+  const { paneCalls } = await loadPlugin({ shell: 'portal' })
+  assert.ok(paneCalls.length >= 1)
+  const data = paneData(paneCalls.at(-1))
+  assert.equal(data.collapsible, true)
+  assert.deepEqual(data.dock, { pane: 'portal-overview', pos: 'center', enforce: true })
+  assert.equal(data.hideOnly, true)
+  assert.equal(data.uncloseable, undefined)
+  assert.equal(data.width, '280px')
+  assert.equal(data.minWidth, '220px')
+  assert.equal(data.maxWidth, '360px')
+  assert.equal(typeof data.tabLead, 'function')
+  assert.equal(paneCalls.at(-1).title, '艾玛')
+})
+
+test('classic shell: non-collapsible classic right sidebar', async () => {
+  for (const shell of ['classic', '', null]) {
+    const { paneCalls } = await loadPlugin({ shell })
+    const data = paneData(paneCalls.at(-1))
+    assert.equal(data.collapsible, false, `shell=${String(shell)}`)
+    assert.deepEqual(data.dock, { pane: 'workspace', pos: 'right' }, `shell=${String(shell)}`)
+  }
+})
+
+test('no DOM (SSR / Node): register does not throw and falls back to classic', async () => {
+  const { paneCalls } = await loadPlugin({ shell: undefined })
+  const data = paneData(paneCalls.at(-1))
+  assert.equal(data.collapsible, false)
+  assert.deepEqual(data.dock, { pane: 'workspace', pos: 'right' })
+})
+
+test('late or runtime data-shell change re-registers; dispose stops the watcher', async () => {
+  // data-shell not written yet at register() time (empty dataset) → classic.
+  const { paneCalls, observers, disposers } = await loadPlugin({ shell: null })
+  assert.equal(paneData(paneCalls.at(-1)).collapsible, false)
+  assert.equal(observers.length, 1)
+  assert.equal(observers[0].target, globalThis.document.documentElement)
+  assert.deepEqual(observers[0].options, { attributes: true, attributeFilter: ['data-shell'] })
+  // The app writes data-shell="portal" later; the observer fires with the same title.
+  globalThis.document.documentElement.dataset.shell = 'portal'
+  observers[0].cb()
+  const after = paneCalls.at(-1)
+  assert.equal(paneCalls.length >= 2, true)
+  assert.equal(paneData(after).collapsible, true)
+  assert.deepEqual(paneData(after).dock, { pane: 'portal-overview', pos: 'center', enforce: true })
+  assert.equal(after.title, '艾玛')
+  // And switching back to classic flips it back.
+  globalThis.document.documentElement.dataset.shell = 'classic'
+  observers[0].cb()
+  assert.equal(paneData(paneCalls.at(-1)).collapsible, false)
+  assert.deepEqual(paneData(paneCalls.at(-1)).dock, { pane: 'workspace', pos: 'right' })
+  // Dispose tears the watcher down and ignores any late mutation.
+  assert.equal(disposers.length >= 1, true)
+  disposers.forEach(fn => fn())
+  assert.equal(observers[0].disconnected, true)
+  const before = paneCalls.length
+  globalThis.document.documentElement.dataset.shell = 'portal'
+  observers[0].cb()
+  assert.equal(paneCalls.length, before)
+})
+
+test('unchanged title + shell does not re-register', async () => {
+  const { paneCalls, observers } = await loadPlugin({ shell: 'portal' })
+  const before = paneCalls.length
+  observers[0].cb() // same title, same shell → no-op
+  assert.equal(paneCalls.length, before)
+})
+
+test('/state rename re-registers the title; a blank name keeps the last one', async () => {
+  const { paneCalls, intervals, state, result } = await loadPlugin({ shell: 'portal', cachedName: '' })
+  assert.equal(typeof result, 'function') // register returns its cleanup
+  const before = paneCalls.length
+  state.rest = () => Promise.resolve({ ui: { name: '小艾' } })
+  intervals[0]()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(paneCalls.length, before + 1)
+  assert.equal(paneCalls.at(-1).title, '小艾')
+  state.rest = () => Promise.resolve({ ui: { name: '   ' } })
+  intervals[0]()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(paneCalls.length, before + 1)
+  assert.equal(paneCalls.at(-1).title, '小艾')
+})

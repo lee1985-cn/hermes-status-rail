@@ -39,7 +39,8 @@ hermes plugins install lee1985-cn/hermes-status-rail --enable
 1. **技能与工具 → 插件**（Capabilities → Plugins）里打开 **Status Rail**；
 2. `⌘K` → **Reload desktop plugins**（或刷新浏览器页面）。
 
-装好之后右侧会出现「Hermes / 助手」栏，标签页里可以拖到任意栏位。除此之外没有别的配置要做——
+装好之后右侧会出现「Hermes / 助手」栏。新版壳下它是右侧统一面板里的一个标签（每次页面加载都会归位到右侧面板；
+经典壳下可以自由拖动并保留位置）。除此之外没有别的配置要做——
 除非你想改名字、语言或换成自己的形象。
 
 ## 设置
@@ -157,10 +158,15 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 ### 栏位在哪
 
 - **新版（redesign）壳（默认）**：这条栏是右侧统一侧面板的一个标签，和 Overview / Files / Review / Terminal 并列。
-  它停靠在 Overview 所在的分组里（启动时强制归位，所以旧布局里被单独摆成一列的情况会自动修好）。
+  它在**每次页面加载 / 应用启动**时都会被归位到 Overview 所在的分组（拖到别处刷新后会回来；面板内点
+  `⌘K → Reload desktop plugins` 不会重跑当次启动已执行过的归位，要刷新页面）。
+  如果旧布局里 Overview 还没和 Files / Review / Terminal 聚合成一组，升级后第一次点开右侧面板时可能仍是
+  Overview 一列 + 状态栏一列——**再刷新一次页面**就会合并，之后稳定。
 - **手机和窄窗口**：宽度低于 wide 断点时，右侧面板变成一张 sheet，sheet 顶部的标签条照搬该分组的标签——
   Overview 和这条栏都在里面；手机上打开右侧栏再点一下标签就能看到。
-- **经典（classic）壳**：经典右栏，停在工作区旁边。
+- **经典（classic）壳**：经典右栏，停在工作区旁边，且不会收进窄屏抽屉（`compact` 宽度下仍常驻）。
+  从新版壳切到 `?shell=classic` 时，因为两者共用同一份布局存档，状态栏可能还留在工具标签组里——
+  重置一次布局（Reset layout）即可回到工作区旁的独立右栏。
 
 ### 任务卡什么时候显示
 
@@ -207,6 +213,7 @@ hermes plugins doctor hermes-status-rail                       # 运行期加载
 ```bash
 python3 -m unittest test_hooks                              # agent 半：钩子、快照、设置
 cd dashboard && python3 -m unittest test_plugin_api test_sets test_todos test_session_stats    # HTTP 接口：诊断/状态、形象套、待办台账、会话统计
+node --test tests/desktop_shell.test.mjs                   # 界面半：壳检测、dock/collapsible、data-shell 变化重注册（替换 import 的离线测试，不用浏览器）
 ```
 
 `test_hooks.py` 跑在临时 `HERMES_HOME` 上（模块的 `get_hermes_home` 被替换），不会碰到真实状态文件。

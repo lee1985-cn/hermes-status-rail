@@ -21,6 +21,10 @@ const PLUGIN_ID = 'hermes-status-rail'
 // One snapshot shared by the rail and the status-bar chip: polled once.
 const $rail = atom(null)
 
+// The pane's chrome follows the shell; one observer per module instance, torn
+// down on dispose so a reloaded plugin never leaves a second watcher behind.
+let shellObserver = null
+
 const COLORS = {
   idle: '#4a9eff',
   thinking: '#a06bff',
@@ -2289,6 +2293,8 @@ export default {
   id: PLUGIN_ID,
   name: 'Hermes Status Rail',
   async register(ctx) {
+    let disposed = false
+    let cleanup = null
     // Local cache helpers: ctx.storage is absent on older shells.
     const cacheName = value => {
       try {
@@ -2319,44 +2325,82 @@ export default {
 
     // Pane tab shows the configured display name. The cached name paints right
     // on the first frame; /state (or /config, where it exists) then refreshes it.
+    // The pane's chrome follows the shell too: the redesign (portal) shell docks
+    // it into the consolidated right-hand side panel and makes it collapsible;
+    // the classic shell keeps the classic right sidebar and stays
+    // non-collapsible (a classic compact window would hide it with no way back).
     let paneTitle = ''
-    const setTitle = raw => {
-      const next = String(raw || '').trim()
-      if (!next || next === paneTitle) return
-      paneTitle = next
-      cacheName(next)
-      // Same-id re-register replaces in place — the supported title refresh.
+    let lastPortal = null
+    const syncPane = raw => {
+      if (disposed) return
+      const name = String(raw || '').trim()
+      const next = name || paneTitle
+      const portal = inPortalShell()
+      if (!next || (next === paneTitle && portal === lastPortal)) return
+      if (next !== paneTitle) {
+        paneTitle = next
+        cacheName(next)
+      }
+      lastPortal = portal
+      // Same-id re-register replaces in place — the supported refresh path.
       ctx.register({
         id: 'pane',
         area: 'panes',
-        title: next,
+        title: paneTitle,
         // width + clamps, like the core sidebars declare: the rail is a narrow
         // column by design, so a wide pane (a shared side panel, or a stored
         // sash width) must not stretch it across half the window.
         data: {
           placement: 'right',
-          // Collapsible like the core right-side panes (Overview / Files /
-          // Review): below the wide breakpoint the pane leaves the grid and
-          // joins the right side panel's sheet, so its tab stays reachable on
-          // a phone. Without this flag the rail is unreachable there.
-          collapsible: true,
-          // Portal: stack into the Overview panel zone (enforce heals layouts
-          // that already parked the rail in its own column). Classic: the
+          // Portal only: below the wide breakpoint the side panel is a sheet
+          // whose tab strip lists just the zone's collapsible panes — without
+          // this flag the rail is unreachable on a phone. Classic keeps the
+          // pre-0.8.7 behaviour (stays in the grid, never hidden-only).
+          collapsible: portal,
+          // Portal: stack into the Overview panel zone (enforce re-homes a
+          // layout that parked the rail in its own column). Classic: the
           // classic right sidebar, docked beside the workspace.
-          dock: inPortalShell()
+          dock: portal
             ? { pane: 'portal-overview', pos: 'center', enforce: true }
             : { pane: 'workspace', pos: 'right' },
+          // Standing chrome tab, not a closable one: a hide-only tab keeps its
+          // Show/Hide row in the zone menu and stays out of every close verb
+          // ("Close others / to the right"), which would otherwise disable this
+          // single-pane plugin. Never `uncloseable` — that flag marks the chat
+          // workspace anchor and would hijack collapse/close handoff.
+          hideOnly: true,
           width: '280px',
           minWidth: '220px',
           maxWidth: '360px',
-          // The side panel's hover ✕ swaps over this icon; without it the ✕
-          // covers the label and closing the rail is one stray click away.
+          // Tab-strip lead icon (the rail's own glyph), not a close button —
+          // the tab is hide-only, so the strip never draws a hover ✕ on it.
           tabLead: () => jsx(RailIcon, {})
         },
         render: () => jsx(EmmaRail, {})
       })
     }
+    const setTitle = raw => syncPane(raw)
     setTitle((typeof cachedName === 'string' && cachedName.trim()) || tr(detectLang(), 'pane.title'))
+    // A shell switch — or a data-shell attribute written after register() —
+    // changes the dock without any title change, so watch the attribute.
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
+      try {
+        if (shellObserver) shellObserver.disconnect()
+        const observer = new MutationObserver(() => {
+          if (!disposed && shellObserver === observer) syncPane(paneTitle)
+        })
+        shellObserver = observer
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-shell'] })
+        cleanup = () => {
+          disposed = true
+          if (shellObserver === observer) {
+            observer.disconnect()
+            shellObserver = null
+          }
+        }
+        if (typeof ctx.onDispose === 'function') ctx.onDispose(cleanup)
+      } catch (e) {}
+    }
 
     ctx.register({
       id: 'chip',
@@ -2372,6 +2416,7 @@ export default {
     let todosOn = false
     try {
       const probe = await withTimeout(Promise.resolve(ctx.rest('/todos')), 2000)
+      if (disposed) return cleanup
       // `available` only exists from 0.6.0 on. An older backend (plugin updated
       // but the gateway not restarted yet) must keep the page it already had,
       // otherwise the entry vanishes on reload and only comes back on restart.
@@ -2420,7 +2465,9 @@ export default {
 
     try {
       const cfg = await withTimeout(Promise.resolve(ctx.rest('/config')), 2000)
+      if (disposed) return cleanup
       if (cfg && cfg.ui) setTitle(cfg.ui.name)
     } catch (e) {}
+    return cleanup
   }
 }

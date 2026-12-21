@@ -195,12 +195,17 @@ plugin host's permissions.
 ### Where the rail lives
 
 - **Redesign shell (default):** the rail is a tab of the consolidated right-hand side panel, beside
-  Overview / Files / Review / Terminal. It docks into the Overview zone (enforced at boot, so an
-  older layout that parked the rail in its own column is healed).
+  Overview / Files / Review / Terminal. It is re-homed into the Overview zone on **every page load /
+  app start** (dragging it elsewhere does not survive a reload; `⌘K → Reload desktop plugins` does not
+  re-run the boot-time re-home — refresh the page instead). If an older layout has not yet merged
+  Overview with Files / Review / Terminal, the first time you open the side panel after upgrading the
+  rail may still sit in its own column — **refresh once more** and they merge, permanently.
 - **Phones and narrow windows:** below the wide breakpoint that side panel becomes a sheet, and the
   sheet's tab strip mirrors the zone — Overview and the rail are both tabs there, so the rail is
   reachable on a phone by opening the right side panel and tapping its tab.
-- **Classic shell:** the classic right sidebar, docked beside the workspace.
+- **Classic shell:** the classic right sidebar beside the workspace, never collapsed into a narrow
+  sheet. Switching from the redesign shell to `?shell=classic` keeps the shared layout store, so the
+  rail may stay in the tool-tab zone — run Reset layout once to get the standalone right column back.
 
 ### When the task card shows
 
@@ -242,6 +247,7 @@ hermes plugins doctor hermes-status-rail                       # runtime load an
 ```bash
 python3 -m unittest test_hooks                              # agent half: hooks, snapshot, settings
 cd dashboard && python3 -m unittest test_plugin_api test_sets test_todos test_session_stats    # HTTP API: diagnostics/state, avatar sets, pending-task ledger, session stats
+node --test tests/desktop_shell.test.mjs                   # UI half: shell detection, dock/collapsible, re-register on data-shell change (stubbed imports, no browser)
 ```
 
 `test_hooks.py` runs against a throwaway `HERMES_HOME` (the module's `get_hermes_home` is patched), so it
