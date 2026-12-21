@@ -59,6 +59,7 @@ const MESSAGES = {
     'ctx.title': 'Context',
     'ctx.empty': 'No data yet',
     'ctx.total': n => `Total ${n} tokens`,
+    'ctx.compressions': n => `${n} compaction${n === 1 ? '' : 's'}`,
     'ctx.tipIn': 'in',
     'ctx.tipOut': 'out',
     'ctx.tipCache': 'cache hit',
@@ -149,6 +150,7 @@ const MESSAGES = {
     'ctx.title': '上下文',
     'ctx.empty': '暂无数据',
     'ctx.total': n => `累计 ${n} tokens`,
+    'ctx.compressions': n => `压缩 ${n} 次`,
     'ctx.tipIn': '输入',
     'ctx.tipOut': '输出',
     'ctx.tipCache': '缓存命中',
@@ -363,6 +365,10 @@ const mark = t => (t.done ? '✓' : t.s === 'cancelled' ? '✕' : t.s === 'in_pr
 //   context_percent             → the backend's rounded share (0-100)
 //   total                       → the session's cumulative tokens
 //                                 (input + cache read/write + output)
+//   compressions                → compactions of this conversation so far
+//                                 (same counter the built-in context panel
+//                                 prints as "压缩次数：N"; omitted on older
+//                                 shells, then the readout is hidden)
 // A fresh draft or a resumed session with no turn in this gateway process
 // carries no numbers; the card then shows a dash rather than a fake 0.
 
@@ -390,13 +396,24 @@ function contextStats(usage) {
         ? (used / max) * 100
         : 0
   const total = Number(usage.total)
+  // Compactions of this conversation (host usage.compressions). Absent on
+  // older shells → null so the readout hides instead of painting a fake 0;
+  // null/'' are NOT coerced to 0 the way Number(null) would.
+  const rawCompressions = usage.compressions
+  const compressionsNum =
+    rawCompressions === null || rawCompressions === undefined || rawCompressions === ''
+      ? NaN
+      : Number(rawCompressions)
+  const compressions =
+    Number.isFinite(compressionsNum) && compressionsNum >= 0 ? Math.round(compressionsNum) : null
   return {
     hasCtx,
     used: hasCtx ? used : 0,
     max: hasCtx ? max : 0,
     pct: Math.max(0, Math.min(100, Math.round(rawPct))),
     estimated: Boolean(usage.context_estimated),
-    total: Number.isFinite(total) && total > 0 ? total : 0
+    total: Number.isFinite(total) && total > 0 ? total : 0,
+    compressions
   }
 }
 
@@ -511,9 +528,25 @@ function ContextCard({ usage, lang, stats }) {
           })
         : jsx('div', { style: muted, children: tr(lang, 'ctx.empty') }),
       hasAny
-        ? jsx('div', {
-            style: { ...muted, fontVariantNumeric: 'tabular-nums' },
-            children: tr(lang, 'ctx.total', s.total ? compactNumber(s.total) : '—')
+        ? jsxs('div', {
+            style: {
+              ...muted,
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: 8,
+              fontVariantNumeric: 'tabular-nums'
+            },
+            children: [
+              jsx('span', { children: tr(lang, 'ctx.total', s.total ? compactNumber(s.total) : '—') }),
+              // Compaction count shares the total row so the card gains no
+              // extra line; hidden when the shell's usage payload lacks it.
+              s.compressions !== null
+                ? jsx('span', {
+                    style: { marginLeft: 'auto', whiteSpace: 'nowrap' },
+                    children: tr(lang, 'ctx.compressions', s.compressions)
+                  })
+                : null
+            ]
           })
         : null,
       statsText

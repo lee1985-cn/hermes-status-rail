@@ -6,8 +6,8 @@ description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
   todo_list, a short action history, and a Context card (context-window
-  pressure, cumulative session tokens, and session turns / tool steps / elapsed
-  time). Agent half turns lifecycle hooks into
+  pressure, cumulative session tokens, compaction count, and session turns /
+  tool steps / elapsed time). Agent half turns lifecycle hooks into
   one JSON snapshot; the desktop half renders it as a native pane and can also
   be served to the browser Webapp. Generic by default: no personal media, no
   personal paths — name, language and avatar are plugin settings. Optional
@@ -64,7 +64,7 @@ config_schema:
     type: bool
     default: true
     label: Context card
-    description: Show the context-window meter and cumulative tokens at the bottom of the rail. Turn off to hide the whole card.
+    description: Show the context-window meter, cumulative tokens and compaction count at the bottom of the rail. Turn off to hide the whole card.
   show_session_stats:
     type: bool
     default: true

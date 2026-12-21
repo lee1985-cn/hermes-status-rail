@@ -108,10 +108,39 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
-  return { mod, ctx, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result }
+  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result }
 }
 
 const paneData = call => call.data
+
+/** Depth-first search of a jsx-stub tree for the first element matching `match`. */
+function findElement(node, match) {
+  if (!node || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findElement(child, match)
+      if (hit) return hit
+    }
+    return null
+  }
+  if (match(node)) return node
+  return findElement(node.props && node.props.children, match)
+}
+
+/** Visible text of a jsx-stub tree (host elements only — never calls child components). */
+function treeText(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(treeText).join(' ')
+  return treeText(node.props && node.props.children)
+}
+
+/** Render the rail's Context card from the current stub host state. */
+function contextCard(paneCalls) {
+  const rail = paneCalls.at(-1).render()
+  const card = findElement(rail.type(rail.props), node => typeof node.type === 'function' && node.type.name === 'ContextCard')
+  return card ? treeText(card.type(card.props)) : null
+}
 
 test('portal shell: collapsible + docked into the Overview zone', async () => {
   const { paneCalls } = await loadPlugin({ shell: 'portal' })
@@ -251,4 +280,39 @@ test('a second register on the same module disposes the previous instance', asyn
   // The new instance still follows the shell.
   observers[1].cb()
   assert.equal(paneData(paneCalls.at(-1)).collapsible, true)
+})
+
+test('Context card shows the host compaction count and hides it when the field is absent', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
+  const { dir, paneCalls } = await loadPlugin({ shell: 'portal' })
+  // Same sdk-stub module instance the plugin imported: mutate its host state.
+  const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
+  const usage = sdk.atom({ context_used: 900, context_max: 1000, total: 150000, compressions: 3 })
+  sdk.host.state.focusedUsage = usage
+
+  let text = contextCard(paneCalls)
+  assert.ok(text, 'Context card renders when the shell exposes focusedUsage')
+  assert.match(text, /累计 150k tokens/)
+  assert.match(text, /压缩 3 次/)
+
+  // 0 is a real reading (the host's own panel prints it too), not "no data".
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 0 })
+  assert.match(contextCard(paneCalls), /压缩 0 次/)
+
+  // Older shell without the field → readout hidden, rest of the card intact.
+  usage.set({ context_used: 900, context_max: 1000, total: 150000 })
+  text = contextCard(paneCalls)
+  assert.doesNotMatch(text, /压缩/)
+  assert.match(text, /累计 150k tokens/)
+
+  // null must not be coerced to 0 (the Number(null) === 0 trap).
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: null })
+  assert.doesNotMatch(contextCard(paneCalls), /压缩/)
+
+  // English copy: singular / plural.
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 1 })
+  assert.match(contextCard(paneCalls), /1 compaction\b/)
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 2 })
+  assert.match(contextCard(paneCalls), /2 compactions\b/)
 })

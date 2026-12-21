@@ -4,8 +4,8 @@
 
 A right-hand status rail for [Hermes Agent](https://hermes-agent.nousresearch.com): an avatar, a live
 state (thinking / working / creating / milestone / done), the current task card driven by the agent's
-`todo_list`, a short action history, and a Context card showing context-window pressure and session
-tokens. One package serves both the desktop app and the browser Webapp (`:9120`).
+`todo_list`, a short action history, and a Context card showing context-window pressure, session
+tokens and the compaction count. One package serves both the desktop app and the browser Webapp (`:9120`).
 
 **[Install in Hermes Desktop](hermes://plugin/install?repo=lee1985-cn/hermes-status-rail&enable=1)** —
 or see [Install](#install) below.
@@ -29,7 +29,7 @@ files. A still frame is in [docs/screenshot.webp](docs/screenshot.webp); the 2:1
 
 **What you get:** an avatar that shows what the agent is doing, a card listing the current plan (driven by
 the agent's `todo_list`), the last few actions, and a Context card (context window pressure + cumulative
-session tokens) — in the right-hand rail of the desktop app and of the
+session tokens + compaction count) — in the right-hand rail of the desktop app and of the
 browser Webapp. Everything visible is a setting; with the defaults the package ships no media at all (the
 avatar is drawn in code), so it carries nothing personal.
 
@@ -68,7 +68,7 @@ Declared in `plugin.yaml` (`config_schema`), stored under
 | `media_dir` | *(empty)* | Folder with per-state videos/posters (absolute, or relative to the plugin) |
 | `media_map` | `{}` | Per-state override, e.g. `{"thinking": {"video": "videos/thinking.mp4"}}` |
 | `state_file` | *(empty)* | Snapshot path; empty = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
-| `show_context` | `true` | Context card (meter + cumulative tokens). Off hides the whole card |
+| `show_context` | `true` | Context card (meter + cumulative tokens + compaction count). Off hides the whole card |
 | `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable |
 | `show_todos` | `true` | Pending-tasks page + sidebar entry where `scripts/todo_ledger.py` exists. Off hides them even then |
 | `show_preview` | `true` | State-preview row (idle / thinking / working …) — previews the avatar without writing the state file |
@@ -226,6 +226,10 @@ no RPC and no polling:
   `~` prefix when the backend marks the figure as estimated.
 - **Share bar** — the rounded percentage; blue below 75%, amber from 75%, red from 90%.
 - **Session total** — cumulative tokens for this session (input + cache read/write + output).
+- **Compactions** — how many times this conversation has been compacted so far (e.g. `3 compactions`),
+  read from the same `usage.compressions` counter the built-in context panel prints (`压缩次数：N`);
+  it sits on the session-total row, right-aligned. Hidden when an older shell's usage payload has no
+  such field or the session agent has been idle-evicted — no fake 0.
 - **Session row** — `turns · steps · elapsed` (e.g. `3 turns · 137 steps · 25m`), read from the
   profile's session store (`state.db`) through the plugin's `/session-stats` route: turns are user
   messages, steps are tool calls, elapsed counts up live while the session runs and stops at
