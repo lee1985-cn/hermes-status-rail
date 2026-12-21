@@ -2333,6 +2333,7 @@ export default {
     let paneTitle = ''
     let lastPortal = null
     let observer = null
+    let stopPoll = null
     // A second register() on the same module instance replaces the first:
     // stop the old watcher and mark the old closure disposed before setting up.
     if (activeDispose) {
@@ -2350,6 +2351,12 @@ export default {
         } catch (e) {}
         if (shellObserver === observer) shellObserver = null
       }
+      if (typeof stopPoll === 'function') {
+        try {
+          stopPoll()
+        } catch (e) {}
+      }
+      stopPoll = null
     }
     cleanup = () => {
       stop()
@@ -2406,6 +2413,9 @@ export default {
       } catch (e) {
         // Commit nothing: the next /state poll or shell mutation retries, so a
         // failed register never leaves the pane stuck on stale chrome.
+        // Defensive: the current host register() only stores the contribution,
+        // but it runs registry listeners synchronously and a future host may
+        // validate the dock target, so a throw must not brick the plugin.
         return
       }
       if (next !== paneTitle) {
@@ -2415,6 +2425,7 @@ export default {
       lastPortal = portal
     }
     const setTitle = raw => syncPane(raw)
+    const fallbackTitle = (typeof cachedName === 'string' && cachedName.trim()) || tr(detectLang(), 'pane.title')
     // Install the watcher before the first sync so a data-shell change that
     // lands between register() and the first setTitle is still observed.
     if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
@@ -2434,7 +2445,7 @@ export default {
         observer = null
       }
     }
-    setTitle((typeof cachedName === 'string' && cachedName.trim()) || tr(detectLang(), 'pane.title'))
+    setTitle(fallbackTitle)
 
     ctx.register({
       id: 'chip',
@@ -2483,7 +2494,7 @@ export default {
       $rail.set(next)
       // Always retry with the current name (a blank name keeps the last one):
       // a pane register that failed on a previous frame gets another chance.
-      setTitle((next.ui && next.ui.name) || paneTitle)
+      setTitle((next.ui && next.ui.name) || paneTitle || fallbackTitle)
       if (opts && opts.diag) maybeDiag(ctx, next)
     }
     const pull = () => {
@@ -2496,7 +2507,7 @@ export default {
     REST = ctx.rest
     PULL = pull
     pull()
-    ctx.setInterval(pull, 2000)
+    stopPoll = ctx.setInterval(pull, 2000)
     ctx.onEvent('plugin.hermes-status-rail.state', ev => apply(ev && (ev.payload || ev)))
 
     try {

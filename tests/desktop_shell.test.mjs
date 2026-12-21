@@ -81,6 +81,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
   const failNextPane = { count: failPane }
   const disposers = []
   const intervals = []
+  const stoppedIntervals = []
   const state = { rest: () => Promise.resolve({ available: false }) }
   const ctx = {
     storage: { get: () => cachedName, set: () => {} },
@@ -96,14 +97,18 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
       }
       return () => {}
     },
-    setInterval: fn => { intervals.push(fn); return intervals.length },
+    setInterval: fn => {
+      intervals.push(fn)
+      const index = intervals.length - 1
+      return () => { stoppedIntervals.push(index) }
+    },
     onEvent: () => () => {},
     onDispose: fn => { disposers.push(fn) },
     rest: path => state.rest(path),
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
-  return { mod, ctx, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, state, result }
+  return { mod, ctx, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result }
 }
 
 const paneData = call => call.data
@@ -193,20 +198,17 @@ test('/state rename re-registers the title; a blank name keeps the last one', as
 })
 
 test('a failed first pane register does not kill the plugin and the poll retries', async () => {
-  const { paneCalls, paneAttempts, allCalls, observers, intervals, state } = await loadPlugin({ shell: 'portal', failPane: 1 })
-  // The first setTitle threw: no pane registered, state not committed, but the
-  // rest of the plugin (chip, poll, observer) still came up.
-  assert.equal(paneCalls.length, 0)
-  assert.equal(paneAttempts.length, 1)
+  const { paneCalls, paneAttempts, allCalls, observers, intervals } = await loadPlugin({ shell: 'portal', cachedName: '', failPane: 1 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // The first setTitle threw: no pane yet, state not committed, but the rest
+  // of the plugin (chip, poll, observer) still came up. The startup /state
+  // poll then retried with the fallback title and succeeded.
+  assert.equal(paneAttempts.length >= 2, true)
+  assert.equal(paneCalls.length, 1)
+  assert.equal(paneCalls[0].title, 'Assistant')
   assert.equal(allCalls.some(c => c.id === 'chip'), true)
   assert.equal(observers.length, 1)
   assert.equal(intervals.length, 1)
-  // The next /state poll carries the same title + shell and must retry.
-  state.rest = path => Promise.resolve(path === '/state' ? { ui: { name: '艾玛' } } : { available: false })
-  intervals[0]()
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(paneCalls.length, 1)
-  assert.equal(paneCalls[0].title, '艾玛')
   assert.equal(paneData(paneCalls[0]).collapsible, true)
   assert.deepEqual(paneData(paneCalls[0]).dock, { pane: 'portal-overview', pos: 'center', enforce: true })
 })
@@ -230,11 +232,12 @@ test('a failed runtime shell re-register is not latched and retries on the next 
 })
 
 test('a second register on the same module disposes the previous instance', async () => {
-  const { mod, ctx, paneCalls, observers, intervals, state } = await loadPlugin({ shell: 'classic' })
+  const { mod, ctx, paneCalls, observers, intervals, stoppedIntervals, state } = await loadPlugin({ shell: 'classic' })
   assert.equal(observers.length, 1)
   await mod.default.register(ctx)
   assert.equal(observers.length, 2)
   assert.equal(observers[0].disconnected, true)
+  assert.equal(stoppedIntervals.includes(0), true)
   // The old watcher and old poll are inert after the second register, even
   // when the old poll sees the new shell (which would re-register if live).
   globalThis.document.documentElement.dataset.shell = 'portal'
