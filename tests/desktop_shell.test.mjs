@@ -87,6 +87,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
   const intervals = []
   const stoppedIntervals = []
   const eventsStopped = []
+  const eventHandlers = []
   const state = { rest: restImpl || (() => Promise.resolve({ available: false })) }
   const ctx = {
     storage: { get: () => cachedName, set: () => {} },
@@ -107,7 +108,8 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
       const index = intervals.length - 1
       return () => { stoppedIntervals.push(index) }
     },
-    onEvent: () => {
+    onEvent: (_topic, fn) => {
+      eventHandlers.push(fn)
       eventsStopped.push('sub')
       return () => { eventsStopped.push('unsub') }
     },
@@ -116,7 +118,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
-  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, eventsStopped, state, result }
+  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, eventsStopped, eventHandlers, state, result }
 }
 
 const paneData = call => call.data
@@ -492,7 +494,7 @@ test('a successful register resets the warn-once streak', async () => {
 })
 
 test('a disposed instance no longer polls /state', async () => {
-  const { disposers, intervals, state } = await loadPlugin({ shell: 'portal' })
+  const { disposers, intervals, state, eventHandlers, allCalls } = await loadPlugin({ shell: 'portal' })
   let stateCalls = 0
   state.rest = path => {
     if (path === '/state') stateCalls += 1
@@ -502,6 +504,11 @@ test('a disposed instance no longer polls /state', async () => {
   intervals[0]()
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(stateCalls, 0)
+  // A late broadcast (apply) after dispose must not overwrite the rail state:
+  // the chip renders from the module-level $rail and puts name/task in title.
+  eventHandlers[0]({ payload: { state: 'working', updated: new Date().toISOString(), task: 'stale-event', ui: { name: '鬼影' } } })
+  const chip = allCalls.find(c => c.id === 'chip').render()
+  assert.doesNotMatch(chip.type(chip.props).props.title, /鬼影|stale-event/)
 })
 
 test('dispose while the /todos probe is in flight leaves no poll behind (even when it rejects)', { timeout: 5000 }, async () => {
