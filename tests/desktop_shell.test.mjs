@@ -25,7 +25,7 @@ after(() => {
 let loadCount = 0
 
 /** Load desktop/plugin.js against stub modules, with a fake DOM shell + ctx. */
-async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl, numericInterval = false } = {}) {
+async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl, disposersSink } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rail-shell-test-'))
   tempDirs.push(dir)
   writeFileSync(join(dir, 'sdk-stub.mjs'), `
@@ -49,7 +49,11 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
   writeFileSync(join(dir, 'react-stub.mjs'), `
     export const useEffect = () => {}
     export const useRef = value => ({ current: value })
-    export const useState = value => [value, () => {}]
+    export const useState = value => {
+      const queue = globalThis.__railTestState
+      if (Array.isArray(queue) && queue.length) return [queue.shift(), () => {}]
+      return [value, () => {}]
+    }
   `)
   writeFileSync(join(dir, 'jsx-stub.mjs'), `
     export const jsx = (type, props) => ({ type, props })
@@ -79,19 +83,10 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
   const paneAttempts = []
   const allCalls = []
   const failNextPane = { count: failPane }
-  const disposers = []
+  const disposers = disposersSink || []
   const intervals = []
   const stoppedIntervals = []
   const state = { rest: restImpl || (() => Promise.resolve({ available: false })) }
-  const cleared = []
-  const realClearInterval = globalThis.clearInterval
-  if (numericInterval) {
-    // Hosts that hand back a raw timer id: spy on clearInterval to see the stop.
-    globalThis.clearInterval = id => { cleared.push(id) }
-  }
-  const restoreClearInterval = () => {
-    if (numericInterval) globalThis.clearInterval = realClearInterval
-  }
   const ctx = {
     storage: { get: () => cachedName, set: () => {} },
     register: c => {
@@ -109,7 +104,6 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
     setInterval: fn => {
       intervals.push(fn)
       const index = intervals.length - 1
-      if (numericInterval) return 42 + index
       return () => { stoppedIntervals.push(index) }
     },
     onEvent: () => () => {},
@@ -118,7 +112,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
-  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result, cleared, restoreClearInterval }
+  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result }
 }
 
 const paneData = call => call.data
@@ -135,6 +129,18 @@ function findElement(node, match) {
   }
   if (match(node)) return node
   return findElement(node.props && node.props.children, match)
+}
+
+/** Depth-first collect of every jsx-stub element matching `match`. */
+function findAll(node, match, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, match, out)
+    return out
+  }
+  if (match(node)) out.push(node)
+  findAll(node.props && node.props.children, match, out)
+  return out
 }
 
 /** Visible text of a jsx-stub tree (host elements only — never calls child components). */
@@ -237,6 +243,7 @@ test('/state rename re-registers the title; a blank name keeps the last one', as
 })
 
 test('a failed first pane register does not kill the plugin and the poll retries', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
   const { paneCalls, paneAttempts, allCalls, observers, intervals } = await loadPlugin({ shell: 'portal', cachedName: '', failPane: 1 })
   await new Promise(resolve => setTimeout(resolve, 20))
   // The first setTitle threw: no pane yet, state not committed, but the rest
@@ -319,11 +326,12 @@ test('Context card shows the host compaction count and hides it when the field i
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: null })
   assert.doesNotMatch(contextCard(paneCalls), /压缩/)
 
-  // '' / negative / NaN / booleans are not readings either — Number(true)
-  // would otherwise paint "压缩 1 次".
-  for (const bad of ['', -1, NaN, true, false]) {
+  // '' / negative / NaN / booleans / blank string / empty array are not
+  // readings either — Number(true), Number(' ') and Number([]) would
+  // otherwise paint "压缩 1 次" / "压缩 0 次".
+  for (const bad of ['', ' ', -1, NaN, true, false, []]) {
     usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: bad })
-    assert.doesNotMatch(contextCard(paneCalls), /压缩/, `compressions=${String(bad)}`)
+    assert.doesNotMatch(contextCard(paneCalls), /压缩/, `compressions=${JSON.stringify(bad)}`)
   }
 
   // English copy: singular / plural.
@@ -381,7 +389,7 @@ test('rail order: Context card sits above the Recent actions card, both in card 
   assert.equal(style.padding, 10)
 })
 
-test('a failed synchronous first register leaves no pane until the poll retries', async () => {
+test('a failed synchronous first register leaves no pane until the startup /state pull retries', async () => {
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
   let releaseState
   const pendingState = new Promise(resolve => { releaseState = resolve })
@@ -389,10 +397,14 @@ test('a failed synchronous first register leaves no pane until the poll retries'
     shell: 'portal',
     cachedName: '',
     failPane: 1,
-    restImpl: path => (path === '/config' ? Promise.resolve({}) : pendingState)
+    restImpl: path => {
+      if (path === '/state') return pendingState
+      if (path === '/config') return Promise.resolve({})
+      return Promise.resolve({ available: false })
+    }
   })
-  // The initial setTitle(fallbackTitle) threw; the /state poll is still in
-  // flight, so nothing has been registered yet.
+  // The initial setTitle(fallbackTitle) threw; the startup /state pull is
+  // still in flight, so nothing has been registered yet.
   assert.equal(paneAttempts.length, 1)
   assert.equal(paneCalls.length, 0)
   assert.equal(intervals.length, 1)
@@ -408,7 +420,7 @@ test('MutationObserver re-syncs with the fallback title while paneTitle is still
     shell: null,
     cachedName: '',
     failPane: 1,
-    restImpl: path => (path === '/config' ? Promise.resolve({}) : new Promise(() => {}))
+    restImpl: path => (path === '/state' ? new Promise(() => {}) : Promise.resolve({ available: false }))
   })
   assert.equal(paneCalls.length, 0)
   globalThis.document.documentElement.dataset.shell = 'portal'
@@ -418,14 +430,51 @@ test('MutationObserver re-syncs with the fallback title while paneTitle is still
   assert.equal(paneData(paneCalls[0]).collapsible, true)
 })
 
-test('dispose clears a numeric poll timer id with clearInterval', async () => {
-  const { disposers, cleared, restoreClearInterval } = await loadPlugin({ shell: 'portal', numericInterval: true })
+test('a shell change after a /state rename keeps the new name (paneTitle wins over fallback)', async () => {
+  const { paneCalls, observers, intervals, state } = await loadPlugin({ shell: 'classic', cachedName: '艾玛' })
+  assert.equal(paneCalls.at(-1).title, '艾玛')
+  state.rest = path => Promise.resolve(path === '/state' ? { ui: { name: 'Emma' } } : { available: false })
+  intervals[0]()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(paneCalls.at(-1).title, 'Emma')
+  globalThis.document.documentElement.dataset.shell = 'portal'
+  observers[0].cb()
+  assert.equal(paneCalls.at(-1).title, 'Emma')
+  assert.equal(paneData(paneCalls.at(-1)).collapsible, true)
+})
+
+test('a persistent register failure warns once, not on every poll', async () => {
+  const originalWarn = console.warn
+  let warns = 0
+  console.warn = () => { warns += 1 }
   try {
-    disposers.forEach(fn => fn())
-    assert.deepEqual(cleared, [42])
+    const { intervals, state } = await loadPlugin({ shell: 'portal', cachedName: '', failPane: 99 })
+    state.rest = path => Promise.resolve(path === '/state' ? { ui: { name: '艾玛' } } : { available: false })
+    intervals[0]()
+    intervals[0]()
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(warns, 1)
   } finally {
-    restoreClearInterval()
+    console.warn = originalWarn
   }
+})
+
+test('dispose while the /todos probe is in flight leaves no poll behind (even when it rejects)', async () => {
+  const sink = []
+  let rejectTodos
+  const todosProbe = new Promise((_, reject) => { rejectTodos = reject })
+  const pending = loadPlugin({
+    shell: 'portal',
+    disposersSink: sink,
+    restImpl: path => (path === '/todos' ? todosProbe : Promise.resolve({ available: false }))
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(sink.length >= 1, true)
+  sink.forEach(fn => fn())
+  rejectTodos(new Error('boom'))
+  const { intervals } = await pending
+  assert.equal(intervals.length, 0)
 })
 
 test('look badge counts only video slots and has no leading space on incomplete sets', async () => {
@@ -446,4 +495,21 @@ test('look badge counts only video slots and has no leading space on incomplete 
 
   const complete = { complete: true, states: { done: { video: 'done.mp4', poster: null } } }
   assert.equal(mod.lookSetBadge(complete), '5/5 +1')
+
+  // Wiring: the Sets panel actually renders the badge from lookSetBadge —
+  // a poster-only optional slot must not add "+N", and an incomplete set with
+  // an optional video must not get a leading space.
+  const renderBadges = sets => {
+    globalThis.__railTestState = [{ active: 'not-a-set', sets, rotate: { mode: 'manual', every_min: 360 } }]
+    try {
+      const tree = mod.SetsPanel({ open: true, onClose: () => {}, lang: 'zh', onChanged: () => {} })
+      return findAll(tree, node => node.props && node.props.style && node.props.style.fontSize === 10).map(node =>
+        treeText(node.props.children)
+      )
+    } finally {
+      delete globalThis.__railTestState
+    }
+  }
+  assert.ok(renderBadges([posterOnly]).every(text => text.trim() !== '+1' && text.trim() !== '+2'))
+  assert.ok(renderBadges([withVideos]).includes('+2'))
 })

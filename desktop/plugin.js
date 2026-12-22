@@ -399,17 +399,16 @@ function contextStats(usage) {
         : 0
   const total = Number(usage.total)
   // Compactions of this conversation (host usage.compressions). Absent on
-  // older shells → null so the readout hides instead of painting a fake 0;
-  // null/'' are NOT coerced to 0 the way Number(null) would, and booleans are
-  // rejected explicitly (Number(true/false) would otherwise read as 1/0).
+  // older shells → null so the readout hides instead of painting a fake 0.
+  // Whitelist: only a finite number or a non-blank numeric string counts, so
+  // null / '' / ' ' / booleans / [] never coerce to 0 or 1.
   const rawCompressions = usage.compressions
   const compressionsNum =
-    rawCompressions === null ||
-    rawCompressions === undefined ||
-    rawCompressions === '' ||
-    typeof rawCompressions === 'boolean'
-      ? NaN
-      : Number(rawCompressions)
+    typeof rawCompressions === 'number'
+      ? rawCompressions
+      : typeof rawCompressions === 'string' && rawCompressions.trim() !== ''
+        ? Number(rawCompressions)
+        : NaN
   const compressions =
     Number.isFinite(compressionsNum) && compressionsNum >= 0 ? Math.round(compressionsNum) : null
   return {
@@ -2365,7 +2364,7 @@ const withTimeout = (promise, ms) =>
   Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))])
 
 // Pure helpers exported for the offline test suite (no runtime host reads these).
-export { extraSlotCount, lookSetBadge }
+export { extraSlotCount, lookSetBadge, SetsPanel }
 
 export default {
   id: PLUGIN_ID,
@@ -2411,6 +2410,9 @@ export default {
     let lastPortal = null
     let observer = null
     let stopPoll = null
+    // Warn once per failure streak (a host that keeps rejecting the pane would
+    // otherwise get one console.warn per 2s poll).
+    let paneWarned = false
     // A second register() on the same module instance replaces the first:
     // stop the old watcher and mark the old closure disposed before setting up.
     if (activeDispose) {
@@ -2431,11 +2433,6 @@ export default {
       if (typeof stopPoll === 'function') {
         try {
           stopPoll()
-        } catch (e) {}
-      } else if (typeof stopPoll === 'number' && typeof clearInterval === 'function') {
-        // Hosts may hand back a raw timer id instead of a cancel closure.
-        try {
-          clearInterval(stopPoll)
         } catch (e) {}
       }
       stopPoll = null
@@ -2498,13 +2495,17 @@ export default {
         // Defensive: the current host register() only stores the contribution,
         // but it runs registry listeners synchronously and a future host may
         // validate the dock target, so a throw must not brick the plugin.
-        try {
-          if (typeof console !== 'undefined' && console.warn) {
-            console.warn('[hermes-status-rail] pane register failed', e)
-          }
-        } catch (_) {}
+        if (!paneWarned) {
+          paneWarned = true
+          try {
+            if (typeof console !== 'undefined' && console.warn) {
+              console.warn('[hermes-status-rail] pane register failed', e)
+            }
+          } catch (_) {}
+        }
         return
       }
+      paneWarned = false
       if (next !== paneTitle) {
         paneTitle = next
         cacheName(next)
@@ -2554,6 +2555,10 @@ export default {
       // otherwise the entry vanishes on reload and only comes back on restart.
       todosOn = Boolean(probe) && probe.available !== false
     } catch (e) {}
+    // A rejected /todos probe also lands here; without this check a dispose
+    // that happened while the probe was in flight would leave the poll below
+    // running forever (stop() has already run and will not run again).
+    if (disposed) return cleanup
     if (todosOn) {
       ctx.register({
         id: 'todos-page',
