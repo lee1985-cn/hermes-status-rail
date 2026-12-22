@@ -36,7 +36,9 @@ const COLORS = {
   error: '#ff5d5d'
 }
 
-const PREVIEW_STATES = ['idle', 'thinking', 'working', 'creating', 'milestone']
+// Preview row states. done / error are included so their optional clips can
+// be checked without waiting for a real turn to finish.
+const PREVIEW_STATES = ['idle', 'thinking', 'working', 'creating', 'milestone', 'done', 'error']
 
 const DEFAULT_UI = { name: 'Hermes', tagline: 'Hermes', avatar: 'builtin', media: {} }
 
@@ -762,6 +764,28 @@ const lookSetBadge = set => {
   return [set.complete ? '5/5' : '', extra ? `+${extra}` : ''].filter(Boolean).join(' ')
 }
 
+// Resolve the active look's media entry for one state. null means "no active
+// look" so Avatar falls back to ui.media (the legacy media_dir/media_map path).
+// done / error are optional slots: use their own file when present, else borrow
+// idle per kind (video and poster fall back independently, matching the
+// backend's per-kind fallback).
+const lookMediaFor = (looks, st) => {
+  const activeId = looks && looks.active
+  const set = activeId && Array.isArray(looks.sets) ? looks.sets.find(s => s.id === activeId) : null
+  if (!set) return null
+  const states = set.states || {}
+  const own = states[st] || {}
+  const idle = states.idle || {}
+  const optional = STATE_EXTRA.includes(st)
+  const videoKey = own.video ? st : (optional && idle.video ? 'idle' : null)
+  const posterKey = own.poster ? st : (optional && idle.poster ? 'idle' : null)
+  const base = `/api/plugins/hermes-status-rail/media/${set.id}`
+  return {
+    video: videoKey ? `${base}/${videoKey}?kind=video` : null,
+    poster: posterKey ? `${base}/${posterKey}?kind=poster` : null
+  }
+}
+
 function SetsPanel({ open, onClose, lang, onChanged }) {
   const [info, setInfo] = useState(null)
   const [err, setErr] = useState('')
@@ -1418,18 +1442,8 @@ function EmmaRail() {
   const action = (data && data.task) || ''
 
   // Resolve media from the live look list. Returning null means "fall back to
-  // ui.media" (the legacy media_dir/media_map path). done/error borrow idle.
-  const mediaFor = st => {
-    const activeId = looks && looks.active
-    const set = activeId && Array.isArray(looks.sets) ? looks.sets.find(s => s.id === activeId) : null
-    if (!set) return null
-    const key = PREVIEW_STATES.includes(st) ? st : 'idle'
-    const entry = (set.states && set.states[key]) || {}
-    return {
-      video: entry.video ? `/api/plugins/hermes-status-rail/media/${set.id}/${key}?kind=video` : null,
-      poster: entry.poster ? `/api/plugins/hermes-status-rail/media/${set.id}/${key}?kind=poster` : null
-    }
-  }
+  // ui.media" (the legacy media_dir/media_map path).
+  const mediaFor = st => lookMediaFor(looks, st)
 
   return jsxs('div', {
     style: {
@@ -2364,7 +2378,7 @@ const withTimeout = (promise, ms) =>
   Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))])
 
 // Pure helpers exported for the offline test suite (no runtime host reads these).
-export { extraSlotCount, lookSetBadge, SetsPanel }
+export { extraSlotCount, lookSetBadge, lookMediaFor, PREVIEW_STATES, SetsPanel }
 
 export default {
   id: PLUGIN_ID,

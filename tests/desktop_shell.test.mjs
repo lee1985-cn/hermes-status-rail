@@ -572,3 +572,75 @@ test('look badge counts only video slots and has no leading space on incomplete 
   assert.ok(renderBadges([posterOnly]).every(text => text.trim() !== '+1' && text.trim() !== '+2'))
   assert.ok(renderBadges([withVideos]).includes('+2'))
 })
+
+test('lookMediaFor serves done/error own clips and falls back per kind to idle', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal' })
+  const base = '/api/plugins/hermes-status-rail/media/night'
+  const looks = {
+    active: 'night',
+    sets: [{
+      id: 'night',
+      states: {
+        idle: { video: 'idle.mp4', poster: 'posters/idle.jpg' },
+        working: { video: 'working.mp4', poster: 'posters/working.jpg' },
+        done: { video: 'done.mp4', poster: 'posters/done.jpg' },
+        // error has only a poster: its video must borrow idle, poster stays own
+        error: { video: null, poster: 'posters/error.jpg' }
+      }
+    }]
+  }
+  assert.deepEqual(mod.lookMediaFor(looks, 'done'), {
+    video: `${base}/done?kind=video`,
+    poster: `${base}/done?kind=poster`
+  })
+  assert.deepEqual(mod.lookMediaFor(looks, 'error'), {
+    video: `${base}/idle?kind=video`,
+    poster: `${base}/error?kind=poster`
+  })
+
+  // done with only a video: poster borrows idle
+  const videoOnly = {
+    active: 'night',
+    sets: [{ id: 'night', states: {
+      idle: { video: 'idle.mp4', poster: 'posters/idle.jpg' },
+      done: { video: 'done.mp4', poster: null }
+    } }]
+  }
+  assert.deepEqual(mod.lookMediaFor(videoOnly, 'done'), {
+    video: `${base}/done?kind=video`,
+    poster: `${base}/idle?kind=poster`
+  })
+
+  // Required states never borrow idle: a missing working clip stays null.
+  const bare = {
+    active: 'night',
+    sets: [{ id: 'night', states: {
+      idle: { video: 'idle.mp4', poster: 'posters/idle.jpg' },
+      working: { video: null, poster: null }
+    } }]
+  }
+  assert.deepEqual(mod.lookMediaFor(bare, 'working'), { video: null, poster: null })
+  // An optional slot with nothing of its own borrows idle for both kinds.
+  assert.deepEqual(mod.lookMediaFor(bare, 'done'), {
+    video: `${base}/idle?kind=video`,
+    poster: `${base}/idle?kind=poster`
+  })
+
+  // No active look → null so Avatar falls back to ui.media (legacy path).
+  assert.equal(mod.lookMediaFor({ active: null, sets: [] }, 'done'), null)
+  assert.equal(mod.lookMediaFor(null, 'error'), null)
+})
+
+test('preview row includes done and error so optional clips are easy to check', async () => {
+  const { mod, paneCalls } = await loadPlugin({ shell: 'portal' })
+  assert.deepEqual(mod.PREVIEW_STATES, [
+    'idle', 'thinking', 'working', 'creating', 'milestone', 'done', 'error'
+  ])
+  const rail = paneCalls.at(-1).render()
+  const tree = rail.type(rail.props)
+  const previewTexts = findAll(tree, node =>
+    node && node.type === 'button' && typeof node.props.children === 'string'
+  ).map(node => node.props.children)
+  assert.ok(previewTexts.includes('Done'), 'preview row should offer done')
+  assert.ok(previewTexts.includes('Error'), 'preview row should offer error')
+})
