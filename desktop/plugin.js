@@ -2410,6 +2410,7 @@ export default {
     let lastPortal = null
     let observer = null
     let stopPoll = null
+    let stopEvent = null
     // Warn once per failure streak (a host that keeps rejecting the pane would
     // otherwise get one console.warn per 2s poll).
     let paneWarned = false
@@ -2436,6 +2437,12 @@ export default {
         } catch (e) {}
       }
       stopPoll = null
+      if (typeof stopEvent === 'function') {
+        try {
+          stopEvent()
+        } catch (e) {}
+      }
+      stopEvent = null
     }
     cleanup = () => {
       stop()
@@ -2582,6 +2589,7 @@ export default {
     // `version`, so reporting from both paths made the shape alternate and
     // posted on nearly every event.
     const apply = (next, opts) => {
+      if (disposed) return
       if (!next || typeof next !== 'object') return
       $rail.set(next)
       // Always retry with the current name (a blank name keeps the last one):
@@ -2590,6 +2598,7 @@ export default {
       if (opts && opts.diag) maybeDiag(ctx, next)
     }
     const pull = () => {
+      if (disposed) return
       Promise.resolve(ctx.rest('/state'))
         .then(data => apply(data, { diag: true }))
         .catch(() => {})
@@ -2600,7 +2609,7 @@ export default {
     PULL = pull
     pull()
     stopPoll = ctx.setInterval(pull, 2000)
-    ctx.onEvent('plugin.hermes-status-rail.state', ev => apply(ev && (ev.payload || ev)))
+    stopEvent = ctx.onEvent('plugin.hermes-status-rail.state', ev => apply(ev && (ev.payload || ev)))
 
     try {
       const cfg = await withTimeout(Promise.resolve(ctx.rest('/config')), 2000)

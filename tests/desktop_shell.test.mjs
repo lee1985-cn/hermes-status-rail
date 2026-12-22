@@ -86,6 +86,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
   const disposers = disposersSink || []
   const intervals = []
   const stoppedIntervals = []
+  const eventsStopped = []
   const state = { rest: restImpl || (() => Promise.resolve({ available: false })) }
   const ctx = {
     storage: { get: () => cachedName, set: () => {} },
@@ -106,13 +107,16 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
       const index = intervals.length - 1
       return () => { stoppedIntervals.push(index) }
     },
-    onEvent: () => () => {},
+    onEvent: () => {
+      eventsStopped.push(eventsStopped.length)
+      return () => { eventsStopped.push('disposed') }
+    },
     onDispose: fn => { disposers.push(fn) },
     rest: path => state.rest(path),
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
-  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result }
+  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, eventsStopped, state, result }
 }
 
 const paneData = call => call.data
@@ -278,12 +282,13 @@ test('a failed runtime shell re-register is not latched and retries on the next 
 })
 
 test('a second register on the same module disposes the previous instance', async () => {
-  const { mod, ctx, paneCalls, observers, intervals, stoppedIntervals, state } = await loadPlugin({ shell: 'classic' })
+  const { mod, ctx, paneCalls, observers, intervals, stoppedIntervals, eventsStopped, state } = await loadPlugin({ shell: 'classic' })
   assert.equal(observers.length, 1)
   await mod.default.register(ctx)
   assert.equal(observers.length, 2)
   assert.equal(observers[0].disconnected, true)
   assert.equal(stoppedIntervals.includes(0), true)
+  assert.equal(eventsStopped.includes('disposed'), true)
   // The old watcher and old poll are inert after the second register, even
   // when the old poll sees the new shell (which would re-register if live).
   globalThis.document.documentElement.dataset.shell = 'portal'
@@ -333,6 +338,10 @@ test('Context card shows the host compaction count and hides it when the field i
     usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: bad })
     assert.doesNotMatch(contextCard(paneCalls), /压缩/, `compressions=${JSON.stringify(bad)}`)
   }
+
+  // A non-blank numeric string is still a reading (Number('4') === 4).
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: '4' })
+  assert.match(contextCard(paneCalls), /压缩 4 次/)
 
   // English copy: singular / plural.
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
@@ -460,16 +469,46 @@ test('a persistent register failure warns once, not on every poll', async () => 
   }
 })
 
+test('a successful register resets the warn-once streak', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
+  const originalWarn = console.warn
+  let warns = 0
+  console.warn = () => { warns += 1 }
+  try {
+    const { intervals, state, failNextPane } = await loadPlugin({ shell: 'portal', cachedName: '', failPane: 1 })
+    state.rest = path => Promise.resolve(path === '/state' ? { ui: { name: '艾玛' } } : { available: false })
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(warns, 1)
+    // A success resets the streak: the next failure warns again.
+    globalThis.document.documentElement.dataset.shell = 'classic'
+    failNextPane.count = 1
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(warns, 2)
+  } finally {
+    console.warn = originalWarn
+  }
+})
+
 test('dispose while the /todos probe is in flight leaves no poll behind (even when it rejects)', async () => {
   const sink = []
   let rejectTodos
+  let todosStarted
+  const started = new Promise(resolve => { todosStarted = resolve })
   const todosProbe = new Promise((_, reject) => { rejectTodos = reject })
   const pending = loadPlugin({
     shell: 'portal',
     disposersSink: sink,
-    restImpl: path => (path === '/todos' ? todosProbe : Promise.resolve({ available: false }))
+    restImpl: path => {
+      if (path === '/todos') {
+        todosStarted()
+        return todosProbe
+      }
+      return Promise.resolve({ available: false })
+    }
   })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await started
   assert.equal(sink.length >= 1, true)
   sink.forEach(fn => fn())
   rejectTodos(new Error('boom'))
