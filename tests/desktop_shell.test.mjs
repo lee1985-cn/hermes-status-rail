@@ -25,7 +25,7 @@ after(() => {
 let loadCount = 0
 
 /** Load desktop/plugin.js against stub modules, with a fake DOM shell + ctx. */
-async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
+async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl, numericInterval = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'rail-shell-test-'))
   tempDirs.push(dir)
   writeFileSync(join(dir, 'sdk-stub.mjs'), `
@@ -82,7 +82,16 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
   const disposers = []
   const intervals = []
   const stoppedIntervals = []
-  const state = { rest: () => Promise.resolve({ available: false }) }
+  const state = { rest: restImpl || (() => Promise.resolve({ available: false })) }
+  const cleared = []
+  const realClearInterval = globalThis.clearInterval
+  if (numericInterval) {
+    // Hosts that hand back a raw timer id: spy on clearInterval to see the stop.
+    globalThis.clearInterval = id => { cleared.push(id) }
+  }
+  const restoreClearInterval = () => {
+    if (numericInterval) globalThis.clearInterval = realClearInterval
+  }
   const ctx = {
     storage: { get: () => cachedName, set: () => {} },
     register: c => {
@@ -100,6 +109,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
     setInterval: fn => {
       intervals.push(fn)
       const index = intervals.length - 1
+      if (numericInterval) return 42 + index
       return () => { stoppedIntervals.push(index) }
     },
     onEvent: () => () => {},
@@ -108,7 +118,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0 } = {}) {
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
-  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result }
+  return { mod, ctx, dir, paneCalls, paneAttempts, allCalls, failNextPane, observers, disposers, intervals, stoppedIntervals, state, result, cleared, restoreClearInterval }
 }
 
 const paneData = call => call.data
@@ -309,12 +319,33 @@ test('Context card shows the host compaction count and hides it when the field i
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: null })
   assert.doesNotMatch(contextCard(paneCalls), /压缩/)
 
+  // '' / negative / NaN / booleans are not readings either — Number(true)
+  // would otherwise paint "压缩 1 次".
+  for (const bad of ['', -1, NaN, true, false]) {
+    usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: bad })
+    assert.doesNotMatch(contextCard(paneCalls), /压缩/, `compressions=${String(bad)}`)
+  }
+
   // English copy: singular / plural.
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 1 })
   assert.match(contextCard(paneCalls), /1 compaction\b/)
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 2 })
   assert.match(contextCard(paneCalls), /2 compactions\b/)
+})
+
+test('Context card total row wraps on narrow rails', async () => {
+  const { dir, paneCalls } = await loadPlugin({ shell: 'portal' })
+  const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
+  sdk.host.state.focusedUsage = sdk.atom({ context_used: 900, context_max: 1000, total: 150000, compressions: 1 })
+  const rail = paneCalls.at(-1).render()
+  const card = findElement(rail.type(rail.props), node => typeof node.type === 'function' && node.type.name === 'ContextCard')
+  assert.ok(card, 'Context card renders')
+  const row = findElement(
+    card.type(card.props),
+    node => node.props && node.props.style && node.props.style.flexWrap === 'wrap' && treeText(node.props.children).includes('150k')
+  )
+  assert.ok(row, 'total row carries flexWrap: wrap')
 })
 
 test('rail order: Context card sits above the Recent actions card, both in card chrome', async () => {
@@ -348,4 +379,71 @@ test('rail order: Context card sits above the Recent actions card, both in card 
   assert.equal(style.borderRadius, 10)
   assert.match(String(style.border), /^1px solid /)
   assert.equal(style.padding, 10)
+})
+
+test('a failed synchronous first register leaves no pane until the poll retries', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
+  let releaseState
+  const pendingState = new Promise(resolve => { releaseState = resolve })
+  const { paneCalls, paneAttempts, intervals } = await loadPlugin({
+    shell: 'portal',
+    cachedName: '',
+    failPane: 1,
+    restImpl: path => (path === '/config' ? Promise.resolve({}) : pendingState)
+  })
+  // The initial setTitle(fallbackTitle) threw; the /state poll is still in
+  // flight, so nothing has been registered yet.
+  assert.equal(paneAttempts.length, 1)
+  assert.equal(paneCalls.length, 0)
+  assert.equal(intervals.length, 1)
+  releaseState({ available: false })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(paneCalls.length, 1)
+  assert.equal(paneCalls[0].title, 'Assistant')
+})
+
+test('MutationObserver re-syncs with the fallback title while paneTitle is still empty', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
+  const { paneCalls, observers } = await loadPlugin({
+    shell: null,
+    cachedName: '',
+    failPane: 1,
+    restImpl: path => (path === '/config' ? Promise.resolve({}) : new Promise(() => {}))
+  })
+  assert.equal(paneCalls.length, 0)
+  globalThis.document.documentElement.dataset.shell = 'portal'
+  observers[0].cb()
+  assert.equal(paneCalls.length, 1)
+  assert.equal(paneCalls[0].title, 'Assistant')
+  assert.equal(paneData(paneCalls[0]).collapsible, true)
+})
+
+test('dispose clears a numeric poll timer id with clearInterval', async () => {
+  const { disposers, cleared, restoreClearInterval } = await loadPlugin({ shell: 'portal', numericInterval: true })
+  try {
+    disposers.forEach(fn => fn())
+    assert.deepEqual(cleared, [42])
+  } finally {
+    restoreClearInterval()
+  }
+})
+
+test('look badge counts only video slots and has no leading space on incomplete sets', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal' })
+  const posterOnly = {
+    complete: false,
+    states: { done: { video: null, poster: 'posters/done.jpg' }, error: { video: null, poster: null } }
+  }
+  assert.equal(mod.extraSlotCount(posterOnly), 0)
+  assert.equal(mod.lookSetBadge(posterOnly), '')
+
+  const withVideos = {
+    complete: false,
+    states: { done: { video: 'done.mp4', poster: null }, error: { video: 'error.mp4', poster: 'posters/error.jpg' } }
+  }
+  assert.equal(mod.extraSlotCount(withVideos), 2)
+  assert.equal(mod.lookSetBadge(withVideos), '+2')
+
+  const complete = { complete: true, states: { done: { video: 'done.mp4', poster: null } } }
+  assert.equal(mod.lookSetBadge(complete), '5/5 +1')
 })

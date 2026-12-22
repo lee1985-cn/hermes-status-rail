@@ -400,10 +400,14 @@ function contextStats(usage) {
   const total = Number(usage.total)
   // Compactions of this conversation (host usage.compressions). Absent on
   // older shells → null so the readout hides instead of painting a fake 0;
-  // null/'' are NOT coerced to 0 the way Number(null) would.
+  // null/'' are NOT coerced to 0 the way Number(null) would, and booleans are
+  // rejected explicitly (Number(true/false) would otherwise read as 1/0).
   const rawCompressions = usage.compressions
   const compressionsNum =
-    rawCompressions === null || rawCompressions === undefined || rawCompressions === ''
+    rawCompressions === null ||
+    rawCompressions === undefined ||
+    rawCompressions === '' ||
+    typeof rawCompressions === 'boolean'
       ? NaN
       : Number(rawCompressions)
   const compressions =
@@ -534,6 +538,7 @@ function ContextCard({ usage, lang, stats }) {
             style: {
               ...muted,
               display: 'flex',
+              flexWrap: 'wrap',
               alignItems: 'baseline',
               gap: 8,
               fontVariantNumeric: 'tabular-nums'
@@ -745,6 +750,18 @@ function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
    /state，头像立刻跟着换。 */
 const STATE5 = ['idle', 'thinking', 'working', 'creating', 'milestone']
 const STATE_EXTRA = ['done', 'error']
+
+// Same yardstick as the backend's `complete`: a slot counts only when its
+// video is present (a poster-only slot does not).
+const extraSlotCount = set =>
+  STATE_EXTRA.filter(s => set.states && set.states[s] && set.states[s].video).length
+
+// Badge text under a look row: "5/5" when complete, "+N" for optional slots.
+// Built by joining parts so an incomplete set never gets a leading space.
+const lookSetBadge = set => {
+  const extra = extraSlotCount(set)
+  return [set.complete ? '5/5' : '', extra ? `+${extra}` : ''].filter(Boolean).join(' ')
+}
 
 function SetsPanel({ open, onClose, lang, onChanged }) {
   const [info, setInfo] = useState(null)
@@ -1015,9 +1032,6 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
     )
   }
 
-  const extraCount = set =>
-    STATE_EXTRA.filter(s => set.states && set.states[s] && (set.states[s].video || set.states[s].poster)).length
-
   const setRow = set =>
     jsxs(
       'div',
@@ -1074,9 +1088,7 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                   }),
                   jsx('div', {
                     style: { fontSize: 10, color: 'var(--ui-text-tertiary, #888)' },
-                    children: set.id === activeId
-                      ? tr(lang, 'sets.active')
-                      : `${set.complete ? '5/5' : ''}${extraCount(set) ? ` +${extraCount(set)}` : ''}`
+                    children: set.id === activeId ? tr(lang, 'sets.active') : lookSetBadge(set)
                   })
                 ]
               }),
@@ -2352,6 +2364,9 @@ function EmmaChip() {
 const withTimeout = (promise, ms) =>
   Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))])
 
+// Pure helpers exported for the offline test suite (no runtime host reads these).
+export { extraSlotCount, lookSetBadge }
+
 export default {
   id: PLUGIN_ID,
   name: 'Hermes Status Rail',
@@ -2417,6 +2432,11 @@ export default {
         try {
           stopPoll()
         } catch (e) {}
+      } else if (typeof stopPoll === 'number' && typeof clearInterval === 'function') {
+        // Hosts may hand back a raw timer id instead of a cancel closure.
+        try {
+          clearInterval(stopPoll)
+        } catch (e) {}
       }
       stopPoll = null
     }
@@ -2478,6 +2498,11 @@ export default {
         // Defensive: the current host register() only stores the contribution,
         // but it runs registry listeners synchronously and a future host may
         // validate the dock target, so a throw must not brick the plugin.
+        try {
+          if (typeof console !== 'undefined' && console.warn) {
+            console.warn('[hermes-status-rail] pane register failed', e)
+          }
+        } catch (_) {}
         return
       }
       if (next !== paneTitle) {
@@ -2499,7 +2524,7 @@ export default {
       }
       try {
         observer = new MutationObserver(() => {
-          if (!disposed && shellObserver === observer) syncPane(paneTitle)
+          if (!disposed && shellObserver === observer) syncPane(paneTitle || fallbackTitle)
         })
         observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-shell'] })
         shellObserver = observer
