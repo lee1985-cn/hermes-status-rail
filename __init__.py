@@ -201,6 +201,22 @@ def _state_file() -> Path:
     return get_hermes_home() / "plugin-data" / PLUGIN_ID / "state.json"
 
 
+def _legacy_media_exists(rel: str) -> bool:
+    """True when a legacy media path points at a real file under media_dir.
+
+    Optional slots (done / error) must not promise a clip that is not on disk:
+    only use the default path when the file exists, otherwise borrow idle's.
+    Explicit media_map overrides are trusted as-is.
+    """
+    try:
+        path = Path(str(rel)).expanduser()
+        if not path.is_absolute():
+            path = Path(_assets_dir_value()) / path
+        return path.is_file()
+    except Exception:
+        return False
+
+
 def _media_map() -> dict:
     override = _CFG.get("media_map") if isinstance(_CFG.get("media_map"), dict) else {}
     out = {}
@@ -210,13 +226,22 @@ def _media_map() -> dict:
             "video": str(item.get("video") or f"videos/{state}.mp4"),
             "poster": str(item.get("poster") or f"posters/{state}.jpg"),
         }
-    # done / error are optional slots: a dedicated clip if one is configured,
-    # otherwise they borrow idle's so an older look never shows a blank avatar.
+    # done / error are optional slots: a dedicated clip if one is configured
+    # (or the default file exists on disk), otherwise they borrow idle's so an
+    # older look never shows a blank avatar.
     for state in _OPTIONAL_LOOK_STATES:
         item = override.get(state) if isinstance(override.get(state), dict) else {}
+        default_video = f"videos/{state}.mp4"
+        default_poster = f"posters/{state}.jpg"
+        own_video = item.get("video") or (
+            default_video if _legacy_media_exists(default_video) else None
+        )
+        own_poster = item.get("poster") or (
+            default_poster if _legacy_media_exists(default_poster) else None
+        )
         out[state] = {
-            "video": str(item.get("video") or out["idle"]["video"]),
-            "poster": str(item.get("poster") or out["idle"]["poster"]),
+            "video": str(own_video or out["idle"]["video"]),
+            "poster": str(own_poster or out["idle"]["poster"]),
         }
     return out
 

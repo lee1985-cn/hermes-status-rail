@@ -201,7 +201,28 @@ def _language() -> str:
     return "zh" if env.startswith("zh") else "en"
 
 
-def _media_map(cfg: dict) -> dict:
+def _legacy_media_base(cfg: dict) -> Path:
+    """Base dir for legacy media_map paths, resolved from the given cfg."""
+    value = cfg.get("media_dir")
+    if isinstance(value, str) and value.strip():
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else (_ROOT / path)
+    return _assets_dir()
+
+
+def _legacy_media_exists(rel: str, base: Path) -> bool:
+    """True when a legacy media path points at a real file under media_dir."""
+    try:
+        path = Path(str(rel)).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        return path.is_file()
+    except Exception:
+        return False
+
+
+def _media_map(cfg: dict, base: Path | None = None) -> dict:
+    base = base or _legacy_media_base(cfg)
     override = cfg.get("media_map") if isinstance(cfg.get("media_map"), dict) else {}
     out = {}
     for state in STATES:
@@ -212,9 +233,17 @@ def _media_map(cfg: dict) -> dict:
         }
     for state in OPTIONAL_STATES:
         item = override.get(state) if isinstance(override.get(state), dict) else {}
+        default_video = f"videos/{state}.mp4"
+        default_poster = f"posters/{state}.jpg"
+        own_video = item.get("video") or (
+            default_video if _legacy_media_exists(default_video, base) else None
+        )
+        own_poster = item.get("poster") or (
+            default_poster if _legacy_media_exists(default_poster, base) else None
+        )
         out[state] = {
-            "video": str(item.get("video") or out["idle"]["video"]),
-            "poster": str(item.get("poster") or out["idle"]["poster"]),
+            "video": str(own_video or out["idle"]["video"]),
+            "poster": str(own_poster or out["idle"]["poster"]),
         }
     return out
 

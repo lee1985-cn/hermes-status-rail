@@ -538,6 +538,33 @@ class PresentationTests(RailTestCase):
         self.assertEqual(out["done"]["poster"], out["idle"]["poster"])
         self.assertEqual(out["error"], out["idle"])
 
+    def test_legacy_optional_slot_uses_file_without_override(self) -> None:
+        media = self.home / "media"
+        (media / "videos").mkdir(parents=True)
+        (media / "posters").mkdir(parents=True)
+        (media / "videos" / "idle.mp4").write_bytes(b"\x00")
+        (media / "videos" / "done.mp4").write_bytes(b"\x00")
+        (media / "posters" / "done.jpg").write_bytes(b"\x00")
+        agent._CFG["media_dir"] = str(media)
+        out = agent._media_map()
+        self.assertEqual(out["done"]["video"], "videos/done.mp4")
+        self.assertEqual(out["done"]["poster"], "posters/done.jpg")
+        # error has no file of its own → still borrows idle
+        self.assertEqual(out["error"], out["idle"])
+
+    def test_legacy_optional_slot_missing_file_falls_back_to_idle(self) -> None:
+        media = self.home / "media"
+        (media / "videos").mkdir(parents=True)
+        (media / "posters").mkdir(parents=True)
+        (media / "videos" / "idle.mp4").write_bytes(b"\x00")
+        (media / "posters" / "idle.jpg").write_bytes(b"\x00")
+        # only the poster exists for done; the video is missing
+        (media / "posters" / "done.jpg").write_bytes(b"\x00")
+        agent._CFG["media_dir"] = str(media)
+        out = agent._media_map()
+        self.assertEqual(out["done"]["video"], out["idle"]["video"])
+        self.assertEqual(out["done"]["poster"], "posters/done.jpg")
+
     def test_rotation_pool_skips_excluded_looks(self) -> None:
         media = self.home / "plugin-data" / agent.PLUGIN_ID / "media"
         media.mkdir(parents=True)

@@ -310,6 +310,32 @@ class PluginApiTests(unittest.TestCase):
         self.assertTrue(ui["show"]["context"])
         self.assertEqual(ui["snapshot_only"], "keep")
 
+    def test_state_ui_legacy_optional_slot_uses_file_without_override(self) -> None:
+        media = self.home / "media"
+        (media / "videos").mkdir(parents=True)
+        (media / "posters").mkdir(parents=True)
+        (media / "videos" / "idle.mp4").write_bytes(b"\x00")
+        (media / "videos" / "done.mp4").write_bytes(b"\x00")
+        (media / "posters" / "done.jpg").write_bytes(b"\x00")
+        cfg = plugin_api._defaults()
+        cfg["media_dir"] = str(media)
+        ui = plugin_api._ui(cfg)
+        self.assertEqual(ui["media"]["done"]["video"], "videos/done.mp4")
+        self.assertEqual(ui["media"]["done"]["poster"], "posters/done.jpg")
+        self.assertEqual(ui["media"]["error"], ui["media"]["idle"])
+
+    def test_state_ui_legacy_optional_slot_falls_back_when_file_absent(self) -> None:
+        media = self.home / "media"
+        (media / "videos").mkdir(parents=True)
+        (media / "posters").mkdir(parents=True)
+        (media / "videos" / "idle.mp4").write_bytes(b"\x00")
+        (media / "posters" / "idle.jpg").write_bytes(b"\x00")
+        cfg = plugin_api._defaults()
+        cfg["media_dir"] = str(media)
+        ui = plugin_api._ui(cfg)
+        self.assertEqual(ui["media"]["done"], ui["media"]["idle"])
+        self.assertEqual(ui["media"]["error"], ui["media"]["idle"])
+
 
 if __name__ == "__main__":
     unittest.main()
