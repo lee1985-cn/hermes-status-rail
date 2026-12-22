@@ -108,8 +108,8 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
       return () => { stoppedIntervals.push(index) }
     },
     onEvent: () => {
-      eventsStopped.push(eventsStopped.length)
-      return () => { eventsStopped.push('disposed') }
+      eventsStopped.push('sub')
+      return () => { eventsStopped.push('unsub') }
     },
     onDispose: fn => { disposers.push(fn) },
     rest: path => state.rest(path),
@@ -288,7 +288,7 @@ test('a second register on the same module disposes the previous instance', asyn
   assert.equal(observers.length, 2)
   assert.equal(observers[0].disconnected, true)
   assert.equal(stoppedIntervals.includes(0), true)
-  assert.equal(eventsStopped.includes('disposed'), true)
+  assert.deepEqual(eventsStopped, ['sub', 'unsub', 'sub'])
   // The old watcher and old poll are inert after the second register, even
   // when the old poll sees the new shell (which would re-register if live).
   globalThis.document.documentElement.dataset.shell = 'portal'
@@ -491,7 +491,20 @@ test('a successful register resets the warn-once streak', async () => {
   }
 })
 
-test('dispose while the /todos probe is in flight leaves no poll behind (even when it rejects)', async () => {
+test('a disposed instance no longer polls /state', async () => {
+  const { disposers, intervals, state } = await loadPlugin({ shell: 'portal' })
+  let stateCalls = 0
+  state.rest = path => {
+    if (path === '/state') stateCalls += 1
+    return Promise.resolve(path === '/state' ? { ui: { name: '艾玛' } } : { available: false })
+  }
+  disposers.forEach(fn => fn())
+  intervals[0]()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(stateCalls, 0)
+})
+
+test('dispose while the /todos probe is in flight leaves no poll behind (even when it rejects)', { timeout: 5000 }, async () => {
   const sink = []
   let rejectTodos
   let todosStarted
