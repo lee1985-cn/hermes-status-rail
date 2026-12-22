@@ -79,8 +79,8 @@ class SetsApiTests(unittest.TestCase):
         item = listed["sets"][0]
         self.assertEqual(item["name"], "首批")
         self.assertFalse(item["complete"])
-        self.assertEqual(set(item["states"].keys()), set(plugin_api.STATES))
-        for st in plugin_api.STATES:
+        self.assertEqual(set(item["states"].keys()), set(plugin_api.ALL_STATES))
+        for st in plugin_api.ALL_STATES:
             self.assertEqual(item["states"][st], {"video": None, "poster": None})
 
         # Empty name falls back to "Set N"
@@ -172,6 +172,58 @@ class SetsApiTests(unittest.TestCase):
         self.assertEqual(del_v.status_code, 200)
         self.assertEqual(del_v.json(), {"ok": True})
         self.assertEqual(self.client.get(f"{self.base}/media/{set_id}/idle").status_code, 404)
+
+    def test_optional_done_error_slots_fall_back_to_idle(self) -> None:
+        set_id = self.client.post(f"{self.base}/sets", json={"name": "Optional"}).json()["id"]
+        for st in ("idle", "thinking", "working", "creating", "milestone"):
+            r = self.client.post(
+                f"{self.base}/sets/{set_id}/media/{st}",
+                files={"file": (f"{st}.mp4", b"v", "video/mp4")},
+            )
+            self.assertEqual(r.status_code, 200)
+
+        # No done clip yet → the rail borrows idle's URL for done / error.
+        ui = self.client.get(f"{self.base}/state").json()["ui"]
+        self.assertEqual(ui["media"]["done"], ui["media"]["idle"])
+        self.assertEqual(ui["media"]["error"], ui["media"]["idle"])
+
+        # A dedicated done clip gets its own URL; complete stays true.
+        up = self.client.post(
+            f"{self.base}/sets/{set_id}/media/done",
+            files={"file": ("done.mp4", b"done-bytes", "video/mp4")},
+        )
+        self.assertEqual(up.status_code, 200)
+        self.assertEqual(up.json()["file"], "done.mp4")
+        listed = self.client.get(f"{self.base}/sets").json()
+        self.assertTrue(listed["sets"][0]["complete"])
+        self.assertEqual(listed["sets"][0]["states"]["done"]["video"], "done.mp4")
+        ui = self.client.get(f"{self.base}/state").json()["ui"]
+        self.assertEqual(
+            ui["media"]["done"]["video"],
+            f"/api/plugins/hermes-status-rail/media/{set_id}/done?kind=video",
+        )
+        self.assertEqual(ui["media"]["error"], ui["media"]["idle"])
+        got = self.client.get(f"{self.base}/media/{set_id}/done")
+        self.assertEqual(got.content, b"done-bytes")
+
+        # Removing the done clip restores the idle fallback.
+        d = self.client.delete(f"{self.base}/sets/{set_id}/media/done?kind=video")
+        self.assertEqual(d.status_code, 200)
+        ui = self.client.get(f"{self.base}/state").json()["ui"]
+        self.assertEqual(ui["media"]["done"], ui["media"]["idle"])
+
+    def test_optional_slots_do_not_count_toward_complete(self) -> None:
+        set_id = self.client.post(f"{self.base}/sets", json={"name": "Partial"}).json()["id"]
+        for st in ("idle", "done", "error"):
+            r = self.client.post(
+                f"{self.base}/sets/{set_id}/media/{st}",
+                files={"file": (f"{st}.mp4", b"v", "video/mp4")},
+            )
+            self.assertEqual(r.status_code, 200)
+        item = self.client.get(f"{self.base}/sets").json()["sets"][0]
+        self.assertFalse(item["complete"])
+        self.assertEqual(item["states"]["done"]["video"], "done.mp4")
+        self.assertEqual(item["states"]["error"]["video"], "error.mp4")
 
     def test_upload_replaces_other_extension_same_state_kind(self) -> None:
         set_id = self.client.post(f"{self.base}/sets", json={"name": "ExtSwitch"}).json()["id"]

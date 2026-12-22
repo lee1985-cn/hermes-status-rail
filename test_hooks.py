@@ -515,6 +515,29 @@ class PresentationTests(RailTestCase):
         self.assertIsNotNone(ui["media"]["thinking"]["video"])
         self.assertIsNone(ui["media"]["working"]["video"])
 
+    def test_optional_slots_use_own_clip_or_fall_back_to_idle(self) -> None:
+        media = self.home / "plugin-data" / agent.PLUGIN_ID / "media"
+        (media / "sets" / "night").mkdir(parents=True)
+        (media / "sets" / "night" / "idle.mp4").write_bytes(b"\x00")
+        (media / "sets" / "night" / "done.mp4").write_bytes(b"\x00")
+        (media / "index.json").write_text(
+            json.dumps({"sets": [{"id": "night", "name": "Night"}], "active": "night"}),
+            encoding="utf-8")
+        ui = agent._ui()
+        self.assertEqual(
+            ui["media"]["done"]["video"],
+            "/api/plugins/hermes-status-rail/media/night/done?kind=video",
+        )
+        # error has no file of its own yet → borrows idle's clip
+        self.assertEqual(ui["media"]["error"], ui["media"]["idle"])
+
+    def test_legacy_media_map_optional_slot_override(self) -> None:
+        agent._CFG["media_map"] = {"done": {"video": "videos/finish.mp4"}}
+        out = agent._media_map()
+        self.assertEqual(out["done"]["video"], "videos/finish.mp4")
+        self.assertEqual(out["done"]["poster"], out["idle"]["poster"])
+        self.assertEqual(out["error"], out["idle"])
+
     def test_rotation_pool_skips_excluded_looks(self) -> None:
         media = self.home / "plugin-data" / agent.PLUGIN_ID / "media"
         media.mkdir(parents=True)

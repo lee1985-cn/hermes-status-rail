@@ -82,7 +82,8 @@ videos/milestone.mp4 posters/milestone.jpg
 ```
 
 `media_map` 可以覆盖其中任意路径（相对 `media_dir`）。文件缺失时按 **视频 → 海报 → 内置头像** 三级回落，
-栏位永远不会因为缺文件而崩。`done` 和 `error` 复用 `idle` 的素材。
+栏位永远不会因为缺文件而崩。`done` 和 `error` 是可选槽：放了 `videos/done.mp4` / `videos/error.mp4`
+（或用 `media_map` 覆盖）就用它自己的片子，没放就沿用 `idle`。
 
 ### 形象套 —— 多套形象，在栏里直接管
 
@@ -91,6 +92,8 @@ videos/milestone.mp4 posters/milestone.jpg
 
 - 存放：`<hermes 目录>/plugin-data/hermes-status-rail/media/sets/<id>/` + `index.json`
 - 每个状态：一个视频（`mp4`/`webm`，≤ 80 MB）＋可选封面（`jpg`/`png`/`webp`，≤ 8 MB）
+- 可选状态：面板里「可选状态」一栏可以传 `done` / `error` 的专属视频；留空就沿用 `idle`，
+  也不影响 5/5 完整度标记
 - 上传一套形象后 `avatar` 自动变成 `media`，不用再翻第二个开关
 - **自动轮换**是整套整套地换，不是单个视频：每 N 分钟（默认 360）换到下一套。用时钟算当前是哪一套，
   所以每台设备同一时刻看到的是同一套，刷新页面也不会跳

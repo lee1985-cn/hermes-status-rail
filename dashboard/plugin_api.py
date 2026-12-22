@@ -101,6 +101,10 @@ def _version() -> str:
 _cache: dict = {"at": 0.0, "cfg": None}
 
 STATES = ("idle", "thinking", "working", "creating", "milestone")
+# Optional slots: a set may carry its own done / error clip; when it does not,
+# the rail falls back to the set's idle clip. They never affect `complete`.
+OPTIONAL_STATES = ("done", "error")
+ALL_STATES = STATES + OPTIONAL_STATES
 SET_ID_RE = r"^[a-z0-9][a-z0-9-]{0,31}$"
 VIDEO_EXT = {".mp4", ".webm"}
 POSTER_EXT = {".jpg", ".jpeg", ".png", ".webp"}
@@ -200,14 +204,18 @@ def _language() -> str:
 def _media_map(cfg: dict) -> dict:
     override = cfg.get("media_map") if isinstance(cfg.get("media_map"), dict) else {}
     out = {}
-    for state in ("idle", "thinking", "working", "creating", "milestone"):
+    for state in STATES:
         item = override.get(state) if isinstance(override.get(state), dict) else {}
         out[state] = {
             "video": str(item.get("video") or f"videos/{state}.mp4"),
             "poster": str(item.get("poster") or f"posters/{state}.jpg"),
         }
-    out["done"] = dict(out["idle"])
-    out["error"] = dict(out["idle"])
+    for state in OPTIONAL_STATES:
+        item = override.get(state) if isinstance(override.get(state), dict) else {}
+        out[state] = {
+            "video": str(item.get("video") or out["idle"]["video"]),
+            "poster": str(item.get("poster") or out["idle"]["poster"]),
+        }
     return out
 
 
@@ -231,8 +239,14 @@ def _ui(cfg: dict) -> dict:
                 "video": f"{base}{st}?kind=video" if has_v else None,
                 "poster": f"{base}{st}?kind=poster" if has_p else None,
             }
-        media["done"] = dict(media["idle"])
-        media["error"] = dict(media["idle"])
+        # Optional slots: the set's own clip when it exists, else borrow idle's.
+        for st in OPTIONAL_STATES:
+            has_v = _find_media_file(sid, st, "video") is not None
+            has_p = _find_media_file(sid, st, "poster") is not None
+            media[st] = {
+                "video": f"{base}{st}?kind=video" if has_v else media["idle"]["video"],
+                "poster": f"{base}{st}?kind=poster" if has_p else media["idle"]["poster"],
+            }
         set_info = {"id": sid, "name": look.get("name") or sid}
     return {
         "name": name,
@@ -277,7 +291,7 @@ def _validate_set_id(set_id: str) -> str:
 def _validate_media_params(set_id: str, state: str, kind: str) -> tuple[str, str, str]:
     """Validate set_id, state, and kind parameters or raise 400."""
     _validate_set_id(set_id)
-    if state not in STATES:
+    if state not in ALL_STATES:
         raise HTTPException(status_code=400, detail="bad state")
     if kind not in ("video", "poster"):
         raise HTTPException(status_code=400, detail="bad kind")
@@ -427,15 +441,19 @@ def _find_media_file(set_id: str, state: str, kind: str) -> tuple[Path, str, str
 
 
 def _scan_set_states(set_id: str) -> tuple[dict, bool]:
-    """Inspect disk files for all 5 states of a set and compute completeness."""
+    """Inspect disk files for every state of a set and compute completeness.
+
+    `complete` only counts the five required states; done / error are optional
+    and are reported alongside them so the panel can offer their upload rows.
+    """
     states: dict[str, dict[str, str | None]] = {}
     complete = True
-    for st in STATES:
+    for st in ALL_STATES:
         video = _find_media_file(set_id, st, "video")
         poster = _find_media_file(set_id, st, "poster")
         video_rel = video[2] if video else None
         poster_rel = poster[2] if poster else None
-        if video_rel is None:
+        if st in STATES and video_rel is None:
             complete = False
         states[st] = {"video": video_rel, "poster": poster_rel}
     return states, complete

@@ -204,14 +204,20 @@ def _state_file() -> Path:
 def _media_map() -> dict:
     override = _CFG.get("media_map") if isinstance(_CFG.get("media_map"), dict) else {}
     out = {}
-    for state in ("idle", "thinking", "working", "creating", "milestone"):
+    for state in _LOOK_STATES:
         item = override.get(state) if isinstance(override.get(state), dict) else {}
         out[state] = {
             "video": str(item.get("video") or f"videos/{state}.mp4"),
             "poster": str(item.get("poster") or f"posters/{state}.jpg"),
         }
-    out["done"] = dict(out["idle"])
-    out["error"] = dict(out["idle"])
+    # done / error are optional slots: a dedicated clip if one is configured,
+    # otherwise they borrow idle's so an older look never shows a blank avatar.
+    for state in _OPTIONAL_LOOK_STATES:
+        item = override.get(state) if isinstance(override.get(state), dict) else {}
+        out[state] = {
+            "video": str(item.get("video") or out["idle"]["video"]),
+            "poster": str(item.get("poster") or out["idle"]["poster"]),
+        }
     return out
 
 
@@ -225,6 +231,9 @@ def _assets_dir_value() -> str:
 
 
 _LOOK_STATES = ("idle", "thinking", "working", "creating", "milestone")
+# Optional per-look slots. They are not required for a set to be complete; a
+# missing file simply falls back to idle's clip.
+_OPTIONAL_LOOK_STATES = ("done", "error")
 _LOOK_VIDEO_EXT = (".mp4", ".webm")
 _LOOK_POSTER_EXT = (".jpg", ".jpeg", ".png", ".webp")
 
@@ -295,8 +304,12 @@ def _set_media(set_id: str) -> dict:
             "video": f"{base}{state}?kind=video" if state in videos else None,
             "poster": f"{base}{state}?kind=poster" if state in posters else None,
         }
-    out["done"] = dict(out["idle"])
-    out["error"] = dict(out["idle"])
+    # Optional slots: use the look's own clip when it exists, else borrow idle's.
+    for state in _OPTIONAL_LOOK_STATES:
+        out[state] = {
+            "video": f"{base}{state}?kind=video" if state in videos else out["idle"]["video"],
+            "poster": f"{base}{state}?kind=poster" if state in posters else out["idle"]["poster"],
+        }
     return out
 
 

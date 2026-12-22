@@ -95,7 +95,8 @@ videos/milestone.mp4 posters/milestone.jpg
 
 `media_map` overrides any of those paths (relative to `media_dir`). Missing files fall back to the
 poster, then to the built-in avatar — the rail never breaks on a missing video. `done` and `error`
-reuse the `idle` media.
+are optional slots: add `videos/done.mp4` / `videos/error.mp4` (or override them in `media_map`)
+to give them their own clip; when absent they borrow `idle`.
 
 ### Looks — several avatars, managed from the rail
 
@@ -105,6 +106,8 @@ file editing, no absolute paths, nothing to place by hand.
 
 - Storage: `<hermes home>/plugin-data/hermes-status-rail/media/sets/<id>/` + `index.json`
 - Per state: one clip (`mp4`/`webm`, ≤ 80 MB) and an optional poster (`jpg`/`png`/`webp`, ≤ 8 MB)
+- Optional slots: `done` / `error` clips can be uploaded in the panel's "Optional states" group;
+  leave them empty and they borrow `idle`. They never affect the 5/5 complete badge
 - Uploading a look switches `avatar` to `media` automatically — there is no second switch to flip
 - **Auto rotate** cycles whole looks, not single clips: every N minutes (default 360) the rail moves
   to the next look. The slot is derived from the clock, so every device shows the same look at the

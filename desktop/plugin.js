@@ -93,7 +93,8 @@ const MESSAGES = {
     'sets.confirm': 'Delete this look and all its files?',
     'sets.uploading': 'Uploading…',
     'sets.files': 'States',
-    'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone). The cover is the clip’s first frame — tap a thumbnail to change one.',
+    'sets.optional': 'Optional states (empty = reuse idle)',
+    'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone). The cover is the clip’s first frame — tap a thumbnail to change one. Done / error are optional and fall back to idle when left empty.',
     'sets.needBackend': 'Backend unavailable — update the plugin.',
     'todo.title': 'Pending tasks',
     'todo.pageTitle': 'Pending tasks',
@@ -184,7 +185,8 @@ const MESSAGES = {
     'sets.confirm': '删除这套和它的全部素材？',
     'sets.uploading': '上传中…',
     'sets.files': '五个状态',
-    'sets.hint': '一套 = 五个状态视频。封面自动取视频首帧，点缩略图可以手动换。',
+    'sets.optional': '可选状态（留空就沿用空闲的画面）',
+    'sets.hint': '一套 = 五个状态视频。封面自动取视频首帧，点缩略图可以手动换。完成/出错两条可选，不传就沿用空闲。',
     'sets.needBackend': '后端没就绪，先更新插件。',
     'todo.title': '待办台账',
     'todo.pageTitle': '待办台账',
@@ -742,6 +744,7 @@ function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
    不受 280px 栏宽限制。所有改动都走 ctx.rest，改完重拉清单 + 让侧栏重拉
    /state，头像立刻跟着换。 */
 const STATE5 = ['idle', 'thinking', 'working', 'creating', 'milestone']
+const STATE_EXTRA = ['done', 'error']
 
 function SetsPanel({ open, onClose, lang, onChanged }) {
   const [info, setInfo] = useState(null)
@@ -1012,6 +1015,9 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
     )
   }
 
+  const extraCount = set =>
+    STATE_EXTRA.filter(s => set.states && set.states[s] && (set.states[s].video || set.states[s].poster)).length
+
   const setRow = set =>
     jsxs(
       'div',
@@ -1068,7 +1074,9 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                   }),
                   jsx('div', {
                     style: { fontSize: 10, color: 'var(--ui-text-tertiary, #888)' },
-                    children: set.id === activeId ? tr(lang, 'sets.active') : `${set.complete ? '5/5' : ''}`
+                    children: set.id === activeId
+                      ? tr(lang, 'sets.active')
+                      : `${set.complete ? '5/5' : ''}${extraCount(set) ? ` +${extraCount(set)}` : ''}`
                   })
                 ]
               }),
@@ -1268,7 +1276,17 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
                       },
                       children: [tr(lang, 'sets.files'), ' · ', active.name || active.id]
                     }),
-                    jsx('div', { children: STATE5.map(s => stateRow(active, s)) })
+                    jsx('div', { children: STATE5.map(s => stateRow(active, s)) }),
+                    jsx('div', {
+                      style: {
+                        fontSize: 10.5,
+                        color: 'var(--ui-text-tertiary, #888)',
+                        padding: '8px 0 2px',
+                        letterSpacing: 0.3
+                      },
+                      children: tr(lang, 'sets.optional')
+                    }),
+                    jsx('div', { children: STATE_EXTRA.map(s => stateRow(active, s)) })
                   ]
                 })
               : null
