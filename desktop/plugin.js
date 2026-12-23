@@ -65,7 +65,7 @@ const MESSAGES = {
     'ctx.compressionsApprox': n => `~${n} compaction${n === 1 ? '' : 's'} (may undercount)`,
     'ctx.compressionsTip': 'Context compactions across this conversation',
     'ctx.compressionsApproxTip':
-      'Counted from stored summaries because the logs had no match — in-place compactions overwrite, so this can undercount',
+      'Counted from stored summaries, or the logs may have rotated older compactions out — can undercount',
     'ctx.tipIn': 'in',
     'ctx.tipOut': 'out',
     'ctx.tipCache': 'cache hit',
@@ -161,7 +161,7 @@ const MESSAGES = {
     'ctx.compressionsApprox': n => `约 ${n} 次压缩（可能少算）`,
     'ctx.compressionsTip': '这段对话累计被压缩的次数',
     'ctx.compressionsApproxTip':
-      '日志里没查到，只能按会话库里的摘要行估算；原地压缩会覆盖旧摘要，可能少算',
+      '日志保留期有限，或只能按会话库里的摘要行估算；原地压缩会覆盖旧摘要，可能少算',
     'ctx.tipIn': '输入',
     'ctx.tipOut': '输出',
     'ctx.tipCache': '缓存命中',
@@ -477,21 +477,38 @@ function ContextCard({ usage, lang, stats, showStats = true }) {
   // Compactions of this conversation: the plugin counts them itself in
   // /session-stats (agent.log across the compression lineage); the host's
   // usage.compressions is only a fallback — take the larger of the two.
-  const statsCompressions = st ? parseCompressionCount(st.compressions) : null
+  // `compressions_source: "none"` means the route could not measure anything
+  // (no logs, no summary rows), so it must not paint a fake 0 either.
+  const statsCompressions =
+    st && st.compressions_source !== 'none' ? parseCompressionCount(st.compressions) : null
   const hostCompressions = s ? s.compressions : null
   const compressions =
     statsCompressions === null && hostCompressions === null
       ? null
       : Math.max(statsCompressions ?? 0, hostCompressions ?? 0)
   // When only the state.db summary-row fallback has a number it can undercount
-  // (in-place compaction overwrites the row), so say so instead of claiming an
-  // exact count.
+  // (in-place compaction overwrites the row), and when the oldest retained log
+  // starts after the conversation did some compactions may have rotated out —
+  // say so instead of claiming an exact count.
   const compressionsApprox =
     compressions !== null &&
     Boolean(st) &&
-    st.compressions_source === 'summary' &&
+    (st.compressions_source === 'summary' || st.compressions_partial === true) &&
     statsCompressions !== null &&
     statsCompressions >= (hostCompressions ?? 0)
+  const compressionSpan =
+    compressions !== null
+      ? jsx('span', {
+          style: { marginLeft: 'auto', whiteSpace: 'nowrap' },
+          title: tr(
+            lang,
+            compressionsApprox ? 'ctx.compressionsApproxTip' : 'ctx.compressionsTip'
+          ),
+          children: compressionsApprox
+            ? tr(lang, 'ctx.compressionsApprox', compressions)
+            : tr(lang, 'ctx.compressions', compressions)
+        })
+      : null
   const color =
     s && s.hasCtx
       ? s.pct >= 90
@@ -565,7 +582,16 @@ function ContextCard({ usage, lang, stats, showStats = true }) {
               ? `${s.estimated ? '~' : ''}${compactNumber(s.used)} / ${compactNumber(s.max)}`
               : '— / —'
           })
-        : jsx('div', { style: muted, children: tr(lang, 'ctx.empty') }),
+        : jsxs('div', {
+            style: {
+              ...muted,
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: 8,
+              fontVariantNumeric: 'tabular-nums'
+            },
+            children: [jsx('span', { children: tr(lang, 'ctx.empty') }), compressionSpan]
+          }),
       hasAny
         ? jsxs('div', {
             style: {
@@ -581,18 +607,7 @@ function ContextCard({ usage, lang, stats, showStats = true }) {
               // Compaction count shares the total row so the card gains no
               // extra line; hidden when neither the plugin's /session-stats
               // route nor the shell's usage payload carries it.
-              compressions !== null
-                ? jsx('span', {
-                    style: { marginLeft: 'auto', whiteSpace: 'nowrap' },
-                    title: tr(
-                      lang,
-                      compressionsApprox ? 'ctx.compressionsApproxTip' : 'ctx.compressionsTip'
-                    ),
-                    children: compressionsApprox
-                      ? tr(lang, 'ctx.compressionsApprox', compressions)
-                      : tr(lang, 'ctx.compressions', compressions)
-                  })
-                : null
+              compressionSpan
             ]
           })
         : null,

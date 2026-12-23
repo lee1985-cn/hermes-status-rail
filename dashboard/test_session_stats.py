@@ -8,10 +8,12 @@ Run: cd dashboard && python3 -m unittest test_session_stats
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -31,7 +33,9 @@ CREATE TABLE sessions (
     tool_call_count INTEGER DEFAULT 0,
     api_call_count INTEGER DEFAULT 0,
     parent_session_id TEXT,
-    end_reason TEXT
+    end_reason TEXT,
+    model_config TEXT,
+    source TEXT
 );
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -131,22 +135,25 @@ class SessionStatsTests(unittest.TestCase):
         self.assertFalse(r.json()["available"])
 
     # ---------------------------------------------------- compaction counting
-    def _line(self, sid: str) -> str:
+    def _line(self, sid: str, msgs=(211, 96), ts="2026-12-22 23:00:00") -> str:
         return (
-            f"2026-12-23 11:16:14,981 INFO [{sid}] agent.conversation_compression: "
-            f"context compression done: session={sid} messages=211->96 rough_tokens=~102,603"
-            " awaiting_real_usage=true\n"
+            f"{ts},981 INFO [{sid}] agent.conversation_compression: "
+            f"context compression done: session={sid} messages={msgs[0]}->{msgs[1]}"
+            " rough_tokens=~102,603 awaiting_real_usage=true\n"
         )
 
     def _add_chain(self) -> None:
+        # Conversation started after the default log timestamp, so the logs
+        # cover it fully (not partial).
+        started = datetime(2026, 12, 23, 9, 0, 0).timestamp()
         con = sqlite3.connect(self.db)
         con.executemany(
             "INSERT INTO sessions (id, started_at, parent_session_id, end_reason)"
             " VALUES (?, ?, ?, ?)",
             [
-                ("s-old", 10.0, None, "compression"),
-                ("s-mid", 20.0, "s-old", "compression"),
-                ("s-now", 30.0, "s-mid", None),
+                ("s-old", started, None, "compression"),
+                ("s-mid", started + 100, "s-old", "compression"),
+                ("s-now", started + 200, "s-mid", None),
             ],
         )
         con.commit()
@@ -175,17 +182,18 @@ class SessionStatsTests(unittest.TestCase):
         con.close()
         self._write_logs(
             {
-                "agent.log": self._line("s-now") + self._line("s-unrelated"),
-                "agent.log.1": self._line("s-mid") + self._line("s-mid"),
-                "agent.log.2.gz": self._line("s-old") + "2026-12-23 11:00:00 INFO unrelated\n",
+                "agent.log": self._line("s-now", (211, 96)) + self._line("s-unrelated", (9, 4)),
+                "agent.log.1": self._line("s-mid", (200, 90)) + self._line("s-mid", (210, 95)),
+                "agent.log.2.gz": self._line("s-old", (190, 80)) + "2026-12-22 23:00:00 INFO unrelated\n",
                 # Not a rotation name: must be ignored.
-                "agent.log.bak": self._line("s-now"),
+                "agent.log.bak": self._line("s-now", (999, 1)),
             }
         )
         body = self._get("s-now").json()
         self.assertTrue(body["available"])
         self.assertEqual(body["compressions"], 4)
         self.assertEqual(body["compressions_source"], "log")
+        self.assertEqual(body["compressions_partial"], False)
         self.assertEqual(body["compressions_log"], 4)
         self.assertEqual(body["compressions_summary"], 0)
         self.assertEqual(body["lineage_size"], 3)
@@ -197,17 +205,17 @@ class SessionStatsTests(unittest.TestCase):
 
     def test_compression_log_cache_refreshes_on_append_and_rotation(self) -> None:
         self._add_chain()
-        logs = self._write_logs({"agent.log": self._line("s-now")})
+        logs = self._write_logs({"agent.log": self._line("s-now", (211, 96))})
         self.assertEqual(self._get("s-now").json()["compressions"], 1)
 
         # Appending must invalidate the cached parse (size/mtime change).
         with open(logs / "agent.log", "a", encoding="utf-8") as fh:
-            fh.write(self._line("s-now"))
+            fh.write(self._line("s-now", (220, 100)))
         self.assertEqual(self._get("s-now").json()["compressions"], 2)
 
         # Rotation: old content moves to .1, a fresh agent.log starts over.
         (logs / "agent.log").rename(logs / "agent.log.1")
-        (logs / "agent.log").write_text(self._line("s-now"), encoding="utf-8")
+        (logs / "agent.log").write_text(self._line("s-now", (230, 105)), encoding="utf-8")
         body = self._get("s-now").json()
         self.assertEqual(body["compressions"], 3)
         self.assertEqual(body["compressions_log"], 3)
@@ -230,6 +238,7 @@ class SessionStatsTests(unittest.TestCase):
         self.assertTrue(body["available"])
         self.assertEqual(body["compressions"], 3)
         self.assertEqual(body["compressions_source"], "summary")
+        self.assertEqual(body["compressions_partial"], False)
         self.assertEqual(body["compressions_log"], 0)
         self.assertEqual(body["compressions_summary"], 3)
 
@@ -237,8 +246,8 @@ class SessionStatsTests(unittest.TestCase):
         self._add_chain()
         self._write_logs(
             {
-                "agent.log": self._line("s-now"),
-                "agent.log.1": self._line("s-mid") + self._line("s-mid"),
+                "agent.log": self._line("s-now", (211, 96)),
+                "agent.log.1": self._line("s-mid", (200, 90)) + self._line("s-mid", (210, 95)),
             }
         )
         con = sqlite3.connect(self.db)
@@ -255,7 +264,7 @@ class SessionStatsTests(unittest.TestCase):
 
     def test_summary_rows_used_when_logs_exist_without_matches(self) -> None:
         self._add_chain()
-        self._write_logs({"agent.log": self._line("s-unrelated")})
+        self._write_logs({"agent.log": self._line("s-unrelated", (9, 4))})
         con = sqlite3.connect(self.db)
         con.execute(
             "INSERT INTO messages (session_id, role, _compressed_summary) VALUES ('s-now', 'system', 1)"
@@ -278,17 +287,148 @@ class SessionStatsTests(unittest.TestCase):
         )
         con.commit()
         con.close()
-        self._write_logs({"agent.log": self._line("s-prev") * 2})
+        self._write_logs(
+            {"agent.log": self._line("s-prev", (200, 90)) + self._line("s-prev", (210, 95))}
+        )
         body = self._get("s-new").json()
         self.assertEqual(body["compressions"], 0)
         self.assertEqual(body["lineage_size"], 1)
         self.assertEqual(self._get("s-prev").json()["compressions"], 2)
 
+    def test_delegate_branch_and_tool_forks_are_their_own_conversation(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at, parent_session_id, end_reason, model_config, source)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("p", 100.0, None, "compression", None, None),
+                ("real", 110.0, "p", None, None, None),
+                ("deleg", 105.0, "p", None, json.dumps({"_delegate_from": "p"}), None),
+                ("branch", 106.0, "p", None, json.dumps({"_branched_from": "p"}), None),
+                ("tool", 107.0, "p", None, None, "tool"),
+            ],
+        )
+        con.commit()
+        con.close()
+        self._write_logs(
+            {
+                "agent.log": "".join(
+                    self._line(sid, (200 + i, 90 + i))
+                    for i, sid in enumerate(("p", "real", "deleg", "branch", "tool"))
+                )
+            }
+        )
+        body = self._get("real").json()
+        self.assertEqual(body["lineage_size"], 2)
+        self.assertEqual(body["compressions"], 2)  # p + real only
+        # A delegate/branch/tool child never pulls its parent conversation in.
+        for sid in ("deleg", "branch", "tool"):
+            child = self._get(sid).json()
+            self.assertEqual(child["lineage_size"], 1, sid)
+            self.assertEqual(child["compressions"], 1, sid)
+
+    def test_rollback_noop_lines_are_not_counted(self) -> None:
+        self._add_chain()
+        self._write_logs(
+            {
+                "agent.log": self._line("s-now", (120, 120))
+                + self._line("s-now", (211, 96))
+                + self._line("s-now", (211, 96), ts="2026-12-22 23:05:00")
+            }
+        )
+        # The N->N rollback line is skipped; the two real lines (distinct
+        # timestamps) both count.
+        self.assertEqual(self._get("s-now").json()["compressions"], 2)
+
+    def test_duplicate_line_across_rotations_counts_once(self) -> None:
+        self._add_chain()
+        line = self._line("s-now", (211, 96))
+        self._write_logs({"agent.log": line, "agent.log.1": line, "agent.log.1.gz": line})
+        body = self._get("s-now").json()
+        self.assertEqual(body["compressions"], 1)
+
+    def test_prefix_session_ids_are_not_confused(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at) VALUES (?, ?)",
+            [("s-1", 100.0), ("s-10", 100.0), ("s-100", 100.0)],
+        )
+        con.commit()
+        con.close()
+        self._write_logs(
+            {
+                "agent.log": self._line("s-1", (1, 0))
+                + self._line("s-10", (2, 1))
+                + self._line("s-10", (3, 2))
+                + self._line("s-100", (4, 3))
+            }
+        )
+        self.assertEqual(self._get("s-1").json()["compressions"], 1)
+        self.assertEqual(self._get("s-10").json()["compressions"], 2)
+        self.assertEqual(self._get("s-100").json()["compressions"], 1)
+
+    def test_persisted_high_water_mark_survives_log_rotation_out(self) -> None:
+        self._add_chain()
+        logs = self._write_logs(
+            {
+                "agent.log": self._line("s-now", (211, 96))
+                + self._line("s-now", (220, 100), ts="2026-12-22 23:05:00")
+            }
+        )
+        self.assertEqual(self._get("s-now").json()["compressions"], 2)
+        cache_file = self.home / "plugin-data" / "hermes-status-rail" / "compressions.json"
+        self.assertTrue(cache_file.is_file())
+        # Logs rotate out completely: the count must not shrink.
+        for p in logs.iterdir():
+            p.unlink()
+        body = self._get("s-now").json()
+        self.assertEqual(body["compressions"], 2)
+        self.assertEqual(body["compressions_log"], 2)
+        self.assertEqual(body["compressions_source"], "log")
+        # A fresh log that only shows one line must not lower the high-water mark.
+        (logs / "agent.log").write_text(self._line("s-now", (230, 105)), encoding="utf-8")
+        self.assertEqual(self._get("s-now").json()["compressions"], 2)
+
+    def test_log_cache_keeps_other_profile_entries(self) -> None:
+        self._add_chain()
+        self._write_logs({"agent.log": self._line("s-now", (211, 96))})
+        self.assertEqual(self._get("s-now").json()["compressions"], 1)
+        first_key = str(self.home / "logs" / "agent.log")
+        self.assertIn(first_key, plugin_api._COMPRESSION_LOG_CACHE)
+
+        other = self.home / "other"
+        (other / "logs").mkdir(parents=True)
+        (other / "logs" / "agent.log").write_text("2026-12-22 23:00:00 INFO hello\n", encoding="utf-8")
+        os.environ["HERMES_HOME"] = str(other)
+        plugin_api._cache.update(at=0.0, cfg=None)
+        try:
+            plugin_api._compression_log_counts()
+        finally:
+            os.environ["HERMES_HOME"] = str(self.home)
+            plugin_api._cache.update(at=0.0, cfg=None)
+        # Scanning another profile's logs must not evict this profile's cached parse.
+        self.assertIn(first_key, plugin_api._COMPRESSION_LOG_CACHE)
+
+    def test_compressions_partial_when_logs_start_after_conversation(self) -> None:
+        self._add_chain()
+        # Oldest retained log starts hours after the conversation did.
+        self._write_logs(
+            {
+                "agent.log": self._line(
+                    "s-now", (211, 96), ts="2026-12-23 12:00:00"
+                )
+            }
+        )
+        body = self._get("s-now").json()
+        self.assertEqual(body["compressions"], 1)
+        self.assertEqual(body["compressions_source"], "log")
+        self.assertEqual(body["compressions_partial"], True)
+
     def test_corrupt_gz_log_is_skipped_not_fatal(self) -> None:
         self._add_chain()
         logs = self.home / "logs"
         logs.mkdir()
-        (logs / "agent.log").write_text(self._line("s-now"), encoding="utf-8")
+        (logs / "agent.log").write_text(self._line("s-now", (211, 96)), encoding="utf-8")
         (logs / "agent.log.2.gz").write_bytes(b"not gzip at all")
         body = self._get("s-now").json()
         self.assertTrue(body["available"])

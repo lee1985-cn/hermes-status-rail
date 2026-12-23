@@ -57,7 +57,7 @@ hermes plugins install lee1985-cn/hermes-status-rail --enable
 | `media_map` | `{}` | 单状态覆盖，例如 `{"thinking": {"video": "videos/thinking.mp4", "poster": "posters/thinking.jpg"}}` |
 | `state_file` | 空 | 快照文件路径；留空 = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
 | `show_context` | `true` | 上下文卡片（进度条 + 累计 tokens + 压缩次数）；关掉整块隐藏 |
-| `show_session_stats` | `true` | 上下文卡片里的会话行（轮数 / 步数 / 时长）；还需要 profile 的会话库，探测不到自动隐藏 |
+| `show_session_stats` | `true` | 上下文卡片里的会话行（轮数 / 步数 / 时长）；还需要 profile 的会话库，探测不到自动隐藏。压缩次数不受这个开关影响 |
 | `show_todos` | `true` | 侧栏待办摘要与整页（仅当 profile 有 `scripts/todo_ledger.py`）；关掉即使有脚本也不注册入口 |
 | `show_preview` | `true` | 预览状态那一行（待机 / 思考 / 干活 …），只预览卡片头像，不写状态文件 |
 | `show_plan` | `true` | 本轮任务卡片（任务列表 + 进度条） |
@@ -191,11 +191,15 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 - **本会话累计** —— 这个会话累计 tokens（输入 + 缓存读写 + 输出）。
 - **压缩次数** —— 本对话已发生的上下文压缩次数（如 `本对话压缩 3 次`），由插件自己数：`/session-stats`
   扫 `logs/agent.log` 及其轮转文件（`.1`、`.2` … 含 `.gz`）里的
-  `agent.conversation_compression: context compression done: session=<id>` 行，按会话血缘
-  （压缩换 session 时串起来的 `parent_session_id` 链；`/new` 重置算新对话）汇总。日志里查不到时兜底数
-  `state.db` 里 `messages._compressed_summary='1'` 的行——原地压缩会覆盖同一行，所以会少算，这时文案显示
-  `约 N 次压缩（可能少算）`。宿主 `usage.compressions` 只当备用，两者取大值。和「本会话累计」同一行、
-  靠右显示；两边都没有数字时自动隐藏，不画假 0。
+  `agent.conversation_compression: context compression done: session=<id>` 行，跳过 `messages=N->N`
+  的回滚空操作行，跨轮转文件重复出现的同一行只算一次；按 Hermes 自己的规则沿会话血缘汇总
+  （父会话 `end_reason='compression'` 的 `parent_session_id` 链；`/new` 重置、分支、委派或
+  `source='tool'` 子会话都算另一段对话）。计数以高水位记在
+  `<hermes home>/plugin-data/hermes-status-rail/compressions.json`（保留最新 500 个会话），老日志轮转掉后
+  计数不会往回缩。如果保留的最早日志晚于对话开始，或日志计数少于 `state.db` 里
+  `messages._compressed_summary='1'` 的行数（原地压缩会覆盖同一行，会少算），取较大的那个并标成
+  `约 N 次压缩（可能少算）`。宿主 `usage.compressions` 只当备用，两者取大值。和「本会话累计」同一行
+  （没有 usage 数据时在「暂无数据」那一行）靠右显示；两边都没有数字时自动隐藏，不画假 0。
 - **会话一行** —— `轮数 · 步数 · 时长`（如 `3 轮 · 137 步 · 25m`），由插件自己的
   `/session-stats` 接口从 profile 的会话库（`state.db`）读出：轮 = 用户消息数、步 = 工具调用数、
   时长在会话进行中实时走表，会话结束后停在 `ended_at`。新草稿还没有会话记录、或旧后端没有这个
@@ -210,7 +214,9 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 上报（插件版本、宿主原子是否可用、六个显示开关、聚焦会话 id 前缀）记 `client diag`；Context 卡调 `/session-stats`
 命中/未命中记 `session-stats ok` / `session-stats miss` —— 都不会离开本机。`GET /session-stats`
 只读打开 profile 的 `state.db`（会话行、用户消息数、压缩血缘 id、摘要行）并只读扫描
-`logs/agent.log*`（明文或 gzip）里的上下文压缩行。台账集成启用时，它会在进程内
+`logs/agent.log*`（明文或 gzip）里的上下文压缩行；还会在自己的数据目录写一份很小的计数缓存
+`<hermes home>/plugin-data/hermes-status-rail/compressions.json`（会话 id → 日志里见过的最高压缩次数，
+只在变大时写，保留最新 500 个）。台账集成启用时，它会在进程内
 加载并运行 profile 自己的 `scripts/todo_ledger.py`（见「待办台账」）——那个脚本干什么（比如
 联网刷新聊天卡片、在台账旁边写 `.todo-*.json` 状态文件），都以插件宿主进程的权限执行。
 

@@ -721,32 +721,57 @@ def _safe_float_or_none(value):
 _COMPRESSION_LOG_NAME = re.compile(r"^agent\.log(?:\.\d+)?(?:\.gz)?$")
 _COMPRESSION_LINE = re.compile(
     r"agent\.conversation_compression: context compression done: session=([A-Za-z0-9_.:-]+)"
+    r"(?:[^\n]*?\bmessages=(\d+)->(\d+))?"
 )
+_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _COMPRESSION_MARK = "context compression done"
 _COMPRESSION_LOG_CACHE: dict = {}
 _COMPRESSION_LOG_LOCK = threading.Lock()
+_COMPRESSION_CACHE_FILE = "compressions.json"
+_COMPRESSION_CACHE_MAX = 500
+_COMPRESSION_CACHE_LOCK = threading.Lock()
 
 
-def _parse_compression_log(path: Path) -> dict:
-    """session id → done lines in one log file (plain or gzipped)."""
-    counts: dict = {}
+def _parse_compression_log(path: Path) -> tuple[dict, float | None]:
+    """(line-key → session id, first line's timestamp) for one log file.
+
+    The stripped line is the key so the merge dedupes the same line seen twice
+    (rotation race, or a leftover .N sitting next to .N.gz). Lines where
+    messages=N->N are rollback no-ops — Hermes logs "done" even when the
+    rotation was rolled back — so they are skipped.
+    """
+    lines: dict = {}
+    first_ts = None
     if path.suffix == ".gz":
         handle = gzip.open(path, "rt", encoding="utf-8", errors="replace")
     else:
         handle = open(path, "rt", encoding="utf-8", errors="replace")
     with handle:
         for line in handle:
+            if first_ts is None:
+                ts_match = _LOG_TS.match(line)
+                if ts_match:
+                    try:
+                        first_ts = datetime.strptime(
+                            ts_match.group(1), "%Y-%m-%d %H:%M:%S"
+                        ).timestamp()
+                    except Exception:
+                        first_ts = None
             if _COMPRESSION_MARK not in line:
                 continue
             match = _COMPRESSION_LINE.search(line)
-            if match:
-                sid = match.group(1)
-                counts[sid] = counts.get(sid, 0) + 1
-    return counts
+            if not match:
+                continue
+            before, after = match.group(2), match.group(3)
+            if before is not None and after is not None and int(before) == int(after):
+                continue
+            lines[line.strip()] = match.group(1)
+    return lines, first_ts
 
 
-def _compression_log_counts() -> tuple[dict, bool]:
-    """Merged session-id counts over logs/agent.log* and whether any log exists.
+def _compression_log_counts() -> tuple[dict, bool, float | None]:
+    """Merged session-id counts over logs/agent.log*, whether any log exists,
+    and the earliest timestamp any retained log starts at.
 
     Per-file parse results are cached by (inode, mtime_ns, size) so the 5 s
     poll only re-reads a file after Hermes appends or rotates it.
@@ -758,12 +783,16 @@ def _compression_log_counts() -> tuple[dict, bool]:
         )
     except Exception:
         entries = []
-    merged: dict = {}
+    merged_lines: dict = {}
     any_log = False
+    oldest_ts = None
+    prefix = str(logs) + os.sep
     with _COMPRESSION_LOG_LOCK:
         live = {str(p) for p in entries}
         for key in list(_COMPRESSION_LOG_CACHE):
-            if key not in live:
+            # Only drop stale files under this logs dir: another profile's
+            # entries must survive so interleaved polling does not re-scan them.
+            if key.startswith(prefix) and key not in live:
                 _COMPRESSION_LOG_CACHE.pop(key, None)
         for path in entries:
             try:
@@ -774,78 +803,194 @@ def _compression_log_counts() -> tuple[dict, bool]:
             signature = (st.st_ino, st.st_mtime_ns, st.st_size)
             cached = _COMPRESSION_LOG_CACHE.get(key)
             if cached and cached[0] == signature:
-                counts = cached[1]
+                lines, first_ts = cached[1], cached[2]
             else:
                 try:
-                    counts = _parse_compression_log(path)
-                except Exception:
+                    lines, first_ts = _parse_compression_log(path)
+                except Exception as exc:
+                    if _dedupe_fresh(("logparse", path.name, type(exc).__name__)):
+                        try:
+                            logger.info(
+                                "compression log skipped: %s (%s)", path.name, type(exc).__name__
+                            )
+                        except Exception:
+                            pass
                     continue
-                _COMPRESSION_LOG_CACHE[key] = (signature, counts)
+                _COMPRESSION_LOG_CACHE[key] = (signature, lines, first_ts)
             any_log = True
-            for sid, count in counts.items():
-                merged[sid] = merged.get(sid, 0) + count
-    return merged, any_log
+            merged_lines.update(lines)
+            if first_ts is not None and (oldest_ts is None or first_ts < oldest_ts):
+                oldest_ts = first_ts
+    counts: dict = {}
+    for sid in merged_lines.values():
+        counts[sid] = counts.get(sid, 0) + 1
+    return counts, any_log, oldest_ts
+
+
+def _compression_cache_path() -> Path:
+    return get_hermes_home() / "plugin-data" / PLUGIN_ID / _COMPRESSION_CACHE_FILE
+
+
+def _load_compression_cache() -> dict:
+    try:
+        data = json.loads(_compression_cache_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    out: dict = {}
+    for sid, entry in sessions.items():
+        if not isinstance(sid, str) or not sid:
+            continue
+        if isinstance(entry, dict):
+            count = _safe_int(entry.get("count"))
+            at = _safe_float(entry.get("at"))
+        else:
+            count = _safe_int(entry)
+            at = 0.0
+        if count > 0:
+            out[sid] = {"count": count, "at": at}
+    return out
+
+
+def _merge_persisted_compressions(counts: dict, lineage: list[str]) -> dict:
+    """High-water mark: max of the log scan and what we stored earlier.
+
+    agent.log keeps only a few 5 MB rotations (about a day here), so without a
+    persisted max a long conversation's count would shrink as old lines rotate
+    out. Only this plugin's own data dir is written, and only on increases.
+    """
+    with _COMPRESSION_CACHE_LOCK:
+        stored = _load_compression_cache()
+        changed = False
+        now = time.time()
+        totals: dict = {}
+        for sid in lineage:
+            seen = _safe_int(counts.get(sid, 0))
+            entry = stored.get(sid) or {}
+            prev = _safe_int(entry.get("count", 0))
+            if seen > prev:
+                stored[sid] = {"count": seen, "at": now}
+                prev = seen
+                changed = True
+            totals[sid] = prev
+        if changed:
+            try:
+                items = sorted(
+                    stored.items(), key=lambda kv: kv[1].get("at", 0.0), reverse=True
+                )[:_COMPRESSION_CACHE_MAX]
+                payload = {"sessions": dict(items)}
+                path = _compression_cache_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)
+            except Exception:
+                pass
+        return totals
 
 
 def _compression_lineage(con, sid: str) -> list[str]:
-    """Stored session ids belonging to one conversation across compactions.
+    """Stored session ids of one conversation across its compactions (root → tip).
 
-    A compaction rotates to a fresh session id: the old row ends with
-    end_reason='compression' and the new row points at it via parent_session_id.
-    Walk up while the parent ended in a compression — a user /new reset has
-    end_reason='session_reset', which is a new conversation and stops the walk.
-    Walk down the same edge when this row itself ended in a compression, so an
-    older id in the chain still counts the whole conversation. Older stores
-    without those columns simply return [sid].
+    Mirrors Hermes' own compression-lineage rules: an edge is a continuation
+    only when the parent ended with end_reason='compression' AND the child is
+    not a branch / delegate / reset fork (a model_config marker naming the
+    parent) and not a source='tool' run. A /new reset, branch or delegate
+    session is its own conversation. Older stores without these columns simply
+    return [sid].
     """
-    ids = [sid]
-    seen = {sid}
     try:
         cols = {row[1] for row in con.execute("PRAGMA table_info(sessions)").fetchall()}
     except Exception:
-        return ids
+        return [sid]
     if not {"parent_session_id", "end_reason"} <= cols:
-        return ids
-    cur = sid
-    for _ in range(64):
+        return [sid]
+    wanted = [c for c in ("id", "parent_session_id", "end_reason", "started_at", "model_config", "source") if c in cols]
+    select = ", ".join(wanted)
+    order = "started_at ASC, id ASC" if "started_at" in cols else "id ASC"
+
+    def load(row_id):
         try:
-            row = con.execute(
-                "SELECT parent_session_id FROM sessions WHERE id = ?", (cur,)
-            ).fetchone()
-            if not row or not isinstance(row[0], str) or not row[0]:
-                break
-            parent = row[0]
-            if parent in seen:
-                break
-            prow = con.execute(
-                "SELECT end_reason FROM sessions WHERE id = ?", (parent,)
-            ).fetchone()
+            raw = con.execute(f"SELECT {select} FROM sessions WHERE id = ?", (row_id,)).fetchone()
+        except Exception:
+            return None
+        return dict(zip(wanted, raw)) if raw else None
+
+    def is_fork(row) -> bool:
+        if (row.get("source") or "") == "tool":
+            return True
+        cfg = row.get("model_config")
+        if isinstance(cfg, str):
+            try:
+                cfg = json.loads(cfg)
+            except Exception:
+                return False
+        if not isinstance(cfg, dict):
+            return False
+        markers = (cfg.get("_branched_from"), cfg.get("_delegate_from"), cfg.get("_reset_from"))
+        parent_id = row.get("parent_session_id")
+        return (parent_id in markers) if parent_id else any(m is not None for m in markers)
+
+    def is_compression_child(child) -> bool:
+        parent_id = child.get("parent_session_id")
+        if not parent_id or is_fork(child):
+            return False
+        parent = load(parent_id)
+        return bool(parent and parent.get("end_reason") == "compression")
+
+    me = load(sid)
+    if me is None or is_fork(me):
+        return [sid]
+    root = me
+    ancestors = {sid}
+    for _ in range(128):
+        if not is_compression_child(root):
+            break
+        parent = load(root.get("parent_session_id"))
+        if not parent or parent.get("id") in ancestors:
+            break
+        ancestors.add(parent.get("id"))
+        root = parent
+    lineage = [root.get("id")]
+    seen = set(lineage)
+    current = root
+    for _ in range(128):
+        if current.get("end_reason") != "compression":
+            break
+        try:
+            rows = con.execute(
+                f"SELECT {select} FROM sessions WHERE parent_session_id = ? ORDER BY {order}",
+                (current.get("id"),),
+            ).fetchall()
         except Exception:
             break
-        if not prow or prow[0] != "compression":
-            break
-        seen.add(parent)
-        ids.append(parent)
-        cur = parent
-    cur = sid
-    for _ in range(64):
-        try:
-            row = con.execute("SELECT end_reason FROM sessions WHERE id = ?", (cur,)).fetchone()
-            if not row or row[0] != "compression":
+        next_child = None
+        for raw in rows:
+            child = dict(zip(wanted, raw))
+            if is_compression_child(child):
+                next_child = child
                 break
-            child = con.execute(
-                "SELECT id FROM sessions WHERE parent_session_id = ?"
-                " ORDER BY started_at ASC LIMIT 1",
-                (cur,),
-            ).fetchone()
-        except Exception:
+        if not next_child or next_child.get("id") in seen:
             break
-        if not child or not isinstance(child[0], str) or child[0] in seen:
-            break
-        seen.add(child[0])
-        ids.append(child[0])
-        cur = child[0]
-    return ids
+        lineage.append(next_child.get("id"))
+        seen.add(next_child.get("id"))
+        current = next_child
+    return lineage if sid in lineage else [sid]
+
+
+def _lineage_started_at(con, ids: list[str]):
+    if not ids:
+        return None
+    try:
+        marks = ",".join("?" for _ in ids)
+        row = con.execute(
+            f"SELECT MIN(started_at) FROM sessions WHERE id IN ({marks})", ids
+        ).fetchone()
+        return _safe_float_or_none(row[0]) if row else None
+    except Exception:
+        return None
 
 
 def _summary_compression_rows(con, ids: list[str]) -> int:
@@ -897,8 +1042,9 @@ def _session_stats(session_id: str) -> dict:
         ).fetchone()[0]
         started_at, last_activity_at, ended_at, message_count, tool_call_count, api_call_count = row
         lineage = _compression_lineage(con, sid)
-        log_counts, logs_present = _compression_log_counts()
-        log_total = sum(_safe_int(log_counts.get(item, 0)) for item in lineage)
+        log_counts, logs_present, oldest_log_ts = _compression_log_counts()
+        persisted = _merge_persisted_compressions(log_counts, lineage)
+        log_total = sum(_safe_int(persisted.get(item, 0)) for item in lineage)
         summary_total = _summary_compression_rows(con, lineage)
         if log_total >= summary_total:
             compressions = log_total
@@ -908,6 +1054,13 @@ def _session_stats(session_id: str) -> dict:
             # counting `_compressed_summary='1'` rows can undercount.
             compressions = summary_total
             compressions_source = "summary"
+        lineage_started = _lineage_started_at(con, lineage)
+        compressions_partial = bool(
+            compressions_source == "log"
+            and oldest_log_ts is not None
+            and lineage_started is not None
+            and lineage_started < oldest_log_ts - 60
+        )
         return {
             "available": True,
             "session_id": sid,
@@ -920,6 +1073,7 @@ def _session_stats(session_id: str) -> dict:
             "ended_at": _safe_float_or_none(ended_at) if ended_at not in (None, "") else None,
             "compressions": compressions,
             "compressions_source": compressions_source,
+            "compressions_partial": compressions_partial,
             "compressions_log": log_total,
             "compressions_summary": summary_total,
             "lineage_size": len(lineage),

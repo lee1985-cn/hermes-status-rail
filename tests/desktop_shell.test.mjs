@@ -47,7 +47,10 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
     export const SIDEBAR_NAV_AREA = 'sidebar.nav'
   `)
   writeFileSync(join(dir, 'react-stub.mjs'), `
-    export const useEffect = () => {}
+    export const useEffect = (fn, deps) => {
+      const runner = globalThis.__railTestEffect
+      if (typeof runner === 'function') runner(fn, deps)
+    }
     export const useRef = value => ({ current: value })
     export const useState = value => {
       const queue = globalThis.__railTestState
@@ -386,12 +389,11 @@ test('Context card counts compactions from /session-stats, host usage is only a 
   assert.doesNotMatch(card.text, /压缩 0 次/)
 
   // Max of the two: host 3 beats stats 1, stats 3 beats host 1.
-  card = renderContextCard(paneCalls, { stats: stats({ compressions: 1 }) })
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 3 })
   card = renderContextCard(paneCalls, { stats: stats({ compressions: 1 }) })
   assert.match(card.text, /本对话压缩 3 次/)
-  card = renderContextCard(paneCalls, { stats: stats({ compressions: 3 }) })
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 1 })
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 3 }) })
   assert.match(card.text, /本对话压缩 3 次/)
 
   // 0 from the route is a real reading, not "no data".
@@ -412,6 +414,13 @@ test('Context card counts compactions from /session-stats, host usage is only a 
   assert.ok(approxSpan, 'approx compaction span renders')
   assert.match(String(approxSpan.props.title), /估算|少算/)
 
+  // Logs that start after the conversation did may have lost older compactions
+  // to rotation → also labelled approximate.
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 2, compressions_partial: true })
+  })
+  assert.match(card.text, /约 2 次压缩（可能少算）/)
+
   // A larger host reading wins over the approximate fallback → exact copy.
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 5 })
   card = renderContextCard(paneCalls, {
@@ -430,6 +439,19 @@ test('Context card counts compactions from /session-stats, host usage is only a 
   card = renderContextCard(paneCalls, { stats: null })
   assert.match(card.text, /本对话压缩 5 次/)
 
+  // A route that could not measure anything (source "none") is not a 0 reading:
+  // host fallback still wins, and with no host value the readout stays hidden.
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 0, compressions_source: 'none' })
+  })
+  assert.match(card.text, /本对话压缩 5 次/)
+  usage.set({ context_used: 900, context_max: 1000, total: 150000 })
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 0, compressions_source: 'none' })
+  })
+  assert.doesNotMatch(card.text, /压缩/)
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 5 })
+
   // Neither source carries a number → hidden (no fake 0).
   usage.set({ context_used: 900, context_max: 1000, total: 150000 })
   card = renderContextCard(paneCalls, { stats: null })
@@ -439,6 +461,12 @@ test('Context card counts compactions from /session-stats, host usage is only a 
   card = renderContextCard(paneCalls, { stats: stats({}), showStats: false })
   assert.match(card.text, /本对话压缩 3 次/)
   assert.doesNotMatch(card.text, /2 轮|7 步/)
+
+  // No usage payload at all (fresh draft) still shows the plugin's compaction
+  // count on the empty-state row.
+  card = renderContextCard(paneCalls, { stats: stats({}), usage: null })
+  assert.match(card.text, /暂无数据/)
+  assert.match(card.text, /本对话压缩 3 次/)
 
   // English copy: singular / plural / approximate.
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
@@ -450,6 +478,86 @@ test('Context card counts compactions from /session-stats, host usage is only a 
     stats: stats({ compressions: 2, compressions_source: 'summary' })
   })
   assert.match(card.text, /~2 compactions \(may undercount\)/)
+})
+
+test('rail polls /session-stats even when show_session_stats is off, but not when Context is hidden', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
+  const restCalls = []
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  globalThis.setInterval = () => 0
+  globalThis.clearInterval = () => {}
+  globalThis.__railTestEffect = fn => fn()
+  try {
+    const { dir, paneCalls, intervals, state } = await loadPlugin({ shell: 'portal' })
+    const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
+    sdk.host.state.focusedStoredSessionId = sdk.atom('local-abc')
+    sdk.host.state.focusedUsage = sdk.atom({ context_used: 10, context_max: 100, total: 5 })
+    const now = new Date().toISOString()
+    state.rest = path => {
+      restCalls.push(path)
+      if (path === '/state') {
+        return Promise.resolve({
+          updated: now,
+          state: 'idle',
+          history: [],
+          ui: { name: '艾玛', language: 'zh', show: { stats: false, context: true } }
+        })
+      }
+      if (path.startsWith('/session-stats')) {
+        return Promise.resolve({
+          available: true,
+          session_id: 'local-abc',
+          turns: 1,
+          steps: 1,
+          compressions: 4,
+          compressions_source: 'log'
+        })
+      }
+      return Promise.resolve({ available: false })
+    }
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // show.stats=false: the session row is hidden, but the compaction count
+    // still needs /session-stats, so the poll must keep running.
+    restCalls.length = 0
+    let rail = paneCalls.at(-1).render()
+    rail.type(rail.props)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(
+      restCalls.some(p => p === '/session-stats?session_id=local-abc'),
+      'polls /session-stats with the stored id even when show.stats is false'
+    )
+
+    // show.context=false: the Context card is gone, so the poll must stop.
+    state.rest = path => {
+      restCalls.push(path)
+      if (path === '/state') {
+        return Promise.resolve({
+          updated: now,
+          state: 'idle',
+          history: [],
+          ui: { name: '艾玛', language: 'zh', show: { stats: true, context: false } }
+        })
+      }
+      return Promise.resolve({ available: false })
+    }
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    restCalls.length = 0
+    rail = paneCalls.at(-1).render()
+    rail.type(rail.props)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(
+      !restCalls.some(p => p.startsWith('/session-stats')),
+      'does not poll /session-stats when the Context card is hidden'
+    )
+  } finally {
+    delete globalThis.__railTestEffect
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  }
 })
 
 test('Context card total row wraps on narrow rails', async () => {

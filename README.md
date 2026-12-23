@@ -69,7 +69,7 @@ Declared in `plugin.yaml` (`config_schema`), stored under
 | `media_map` | `{}` | Per-state override, e.g. `{"thinking": {"video": "videos/thinking.mp4"}}` |
 | `state_file` | *(empty)* | Snapshot path; empty = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
 | `show_context` | `true` | Context card (meter + cumulative tokens + compaction count). Off hides the whole card |
-| `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable |
+| `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable. The compaction count does not depend on this switch |
 | `show_todos` | `true` | Pending-tasks page + sidebar entry where `scripts/todo_ledger.py` exists. Off hides them even then |
 | `show_preview` | `true` | State-preview row (idle / thinking / working …) — previews the avatar without writing the state file |
 | `show_plan` | `true` | Task card: the current turn's task list and its progress bar |
@@ -191,7 +191,9 @@ focused stored-id prefix),
 and `session-stats ok` / `session-stats miss` when the Context card's `/session-stats` route answers
 — nothing leaves the machine. `GET /session-stats` opens the profile's `state.db` read-only (the session row,
 its user-message count, the compression lineage ids and summary rows) and scans `logs/agent.log*` read-only
-(plain or gzipped) for context-compression lines. When the ledger integration is active it loads and runs the profile's own
+(plain or gzipped) for context-compression lines. It also writes its own small counter cache at
+`<hermes home>/plugin-data/hermes-status-rail/compressions.json` (session id → highest compaction count
+seen in the logs; only on increases, newest 500 sessions). When the ledger integration is active it loads and runs the profile's own
 `scripts/todo_ledger.py` in-process (see Pending tasks), so whatever that script does — refreshing a
 chat card over the network, writing its `.todo-*.json` state files next to the ledger — runs with the
 plugin host's permissions.
@@ -232,13 +234,18 @@ no RPC and no polling:
 - **Session total** — cumulative tokens for this session (input + cache read/write + output).
 - **Compactions** — how many times this conversation has been compacted so far (e.g. `3 compactions in this chat`),
   counted by the plugin itself: `/session-stats` scans `logs/agent.log` plus its rotations (`.1`, `.2`, … and
-  `.gz`) for `agent.conversation_compression: context compression done: session=<id>` lines and sums them over
-  the conversation's session lineage (the `parent_session_id` chain across compressions — a `/new` reset starts
-  a new conversation). If the logs have no match it falls back to `messages._compressed_summary='1'` rows in
-  `state.db`, which can undercount because an in-place compaction overwrites the same row; that reading is
-  labelled `~N compactions (may undercount)`. The host's `usage.compressions` is only a fallback — the larger
-  of the two wins. It sits on the session-total row, right-aligned, and is hidden when neither source carries a
-  number (no fake 0).
+  `.gz`) for `agent.conversation_compression: context compression done: session=<id>` lines, skips
+  `messages=N->N` rollback no-op lines and dedupes identical lines seen twice across rotations. It sums them
+  over the conversation's session lineage using Hermes' own rules (the `parent_session_id` chain where the
+  parent ended with `end_reason='compression'`; a `/new` reset, branch, delegate or `source='tool'` child is a
+  separate conversation). Counts are kept as a high-water mark in
+  `<hermes home>/plugin-data/hermes-status-rail/compressions.json` (newest 500 sessions), so a long
+  conversation's count does not shrink when old log lines rotate out. If the oldest retained log starts after
+  the conversation did, or the logs show fewer compactions than `messages._compressed_summary='1'` rows in
+  `state.db` (which can undercount because an in-place compaction overwrites the same row), the larger value
+  is shown as `~N compactions (may undercount)`. The host's `usage.compressions` is only a fallback — the
+  larger of the two wins. It sits on the session-total row (or the "No data yet" row when there is no usage
+  payload), right-aligned, and is hidden when neither source carries a number (no fake 0).
 - **Session row** — `turns · steps · elapsed` (e.g. `3 turns · 137 steps · 25m`), read from the
   profile's session store (`state.db`) through the plugin's `/session-stats` route: turns are user
   messages, steps are tool calls, elapsed counts up live while the session runs and stops at
