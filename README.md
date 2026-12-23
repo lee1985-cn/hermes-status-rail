@@ -69,7 +69,7 @@ Declared in `plugin.yaml` (`config_schema`), stored under
 | `media_map` | `{}` | Per-state override, e.g. `{"thinking": {"video": "videos/thinking.mp4"}}` |
 | `state_file` | *(empty)* | Snapshot path; empty = `<hermes home>/plugin-data/hermes-status-rail/state.json` |
 | `show_context` | `true` | Context card (meter + cumulative tokens + compaction count). Off hides the whole card |
-| `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable. The compaction count does not depend on this switch |
+| `show_session_stats` | `true` | Session row in the Context card (turns / tool steps / elapsed). Also needs the profile session store; hidden when unavailable. The compaction count does not depend on this switch: while the Context card is shown, the rail still polls `/session-stats` every 5 s (reads `state.db`, scans the logs, may update its counter cache) — turn off `show_context` to stop that polling |
 | `show_todos` | `true` | Pending-tasks page + sidebar entry where `scripts/todo_ledger.py` exists. Off hides them even then |
 | `show_preview` | `true` | State-preview row (idle / thinking / working …) — previews the avatar without writing the state file |
 | `show_plan` | `true` | Task card: the current turn's task list and its progress bar |
@@ -188,7 +188,8 @@ subprocess. It does write local diagnostic lines to the Hermes log (info level, 
 per shape/session per 5 minutes, session ids truncated to 12 chars): `client diag` from the desktop
 half's `POST /diag` capability report (plugin version, available host atoms, the six show switches,
 focused stored-id prefix),
-and `session-stats ok` / `session-stats miss` when the Context card's `/session-stats` route answers
+`session-stats ok` / `session-stats miss` when the Context card's `/session-stats` route answers, and
+`compression log skipped: <name> (<ExcType>)` when a log file could not be parsed (corrupt gzip etc.)
 — nothing leaves the machine. `GET /session-stats` opens the profile's `state.db` read-only (the session row,
 its user-message count, the compression lineage ids and summary rows) and scans `logs/agent.log*` read-only
 (plain or gzipped) for context-compression lines. It also writes its own small counter cache at
@@ -224,9 +225,11 @@ plugin host's permissions.
 
 ### The Context card
 
-A permanent card near the bottom of the rail (above the Recent actions card), read straight from the desktop host's
-`host.state.focusedUsage` — the same live usage payload the built-in status-bar gauge uses, so it costs
-no RPC and no polling:
+A permanent card near the bottom of the rail (above the Recent actions card). The meter and cumulative tokens are
+read straight from the desktop host's `host.state.focusedUsage` — the same live usage payload the built-in
+status-bar gauge uses, with no extra RPC. The compaction count and the session row come from the plugin's own
+local `/session-stats` route, polled every 5 s while the card is shown (read-only `state.db` + `logs/agent.log*`;
+nothing leaves the machine):
 
 - **Current context** — `context_used / context_max` (prompt pressure vs. the model window), with a
   `~` prefix when the backend marks the figure as estimated.
@@ -234,8 +237,9 @@ no RPC and no polling:
 - **Session total** — cumulative tokens for this session (input + cache read/write + output).
 - **Compactions** — how many times this conversation has been compacted so far (e.g. `3 compactions in this chat`),
   counted by the plugin itself: `/session-stats` scans `logs/agent.log` plus its rotations (`.1`, `.2`, … and
-  `.gz`) for `agent.conversation_compression: context compression done: session=<id>` lines, skips
-  `messages=N->N` rollback no-op lines and dedupes identical lines seen twice across rotations. It sums them
+  `.gz`) for `agent.conversation_compression: context compression done: session=<id>` lines, skips a
+  `done` line right after a rollback / split-failure WARNING for that session, and dedupes identical lines seen
+  twice across rotations. It sums them
   over the conversation's session lineage using Hermes' own rules (the `parent_session_id` chain where the
   parent ended with `end_reason='compression'`; a `/new` reset, branch, delegate or `source='tool'` child is a
   separate conversation). Counts are kept as a high-water mark in

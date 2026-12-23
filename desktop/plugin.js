@@ -427,6 +427,12 @@ function contextStats(usage) {
   }
 }
 
+// The /session-stats payload is only for the session it was fetched for; a
+// response for a previous session must not paint this one's card.
+function statsForSession(stats, storedSid) {
+  return stats && storedSid && stats.session_id === storedSid ? stats : null
+}
+
 /** Non-negative integer compaction count, or null when the payload has none. */
 function parseCompressionCount(raw) {
   const num =
@@ -492,6 +498,7 @@ function ContextCard({ usage, lang, stats, showStats = true }) {
   // say so instead of claiming an exact count.
   const compressionsApprox =
     compressions !== null &&
+    compressions > 0 &&
     Boolean(st) &&
     (st.compressions_source === 'summary' || st.compressions_partial === true) &&
     statsCompressions !== null &&
@@ -586,6 +593,7 @@ function ContextCard({ usage, lang, stats, showStats = true }) {
             style: {
               ...muted,
               display: 'flex',
+              flexWrap: 'wrap',
               alignItems: 'baseline',
               gap: 8,
               fontVariantNumeric: 'tabular-nums'
@@ -1760,7 +1768,7 @@ function EmmaRail() {
 
       // Context / token meter — below the task / ledger cards, gated by the
       // show switch and by the shell actually exposing focusedUsage.
-      showContext ? jsx(ContextCard, { usage, lang, showStats, stats: stats && stats.session_id === storedSid ? stats : null }) : null,
+      showContext ? jsx(ContextCard, { usage, lang, showStats, stats: statsForSession(stats, storedSid) }) : null,
 
       // Recent actions — bottom of the rail, in the same card chrome as the
       // task / ledger / context cards (a borderless block between bordered
@@ -2435,7 +2443,7 @@ const withTimeout = (promise, ms) =>
   Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))])
 
 // Pure helpers exported for the offline test suite (no runtime host reads these).
-export { extraSlotCount, lookSetBadge, lookMediaFor, PREVIEW_STATES, SetsPanel }
+export { extraSlotCount, lookSetBadge, lookMediaFor, PREVIEW_STATES, SetsPanel, statsForSession }
 
 export default {
   id: PLUGIN_ID,

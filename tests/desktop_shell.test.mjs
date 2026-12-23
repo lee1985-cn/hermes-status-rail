@@ -421,6 +421,13 @@ test('Context card counts compactions from /session-stats, host usage is only a 
   })
   assert.match(card.text, /约 2 次压缩（可能少算）/)
 
+  // Zero is never shown as an approximate count.
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 0, compressions_partial: true })
+  })
+  assert.match(card.text, /本对话压缩 0 次/)
+  assert.doesNotMatch(card.text, /约 0 次/)
+
   // A larger host reading wins over the approximate fallback → exact copy.
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 5 })
   card = renderContextCard(paneCalls, {
@@ -483,11 +490,15 @@ test('Context card counts compactions from /session-stats, host usage is only a 
 test('rail polls /session-stats even when show_session_stats is off, but not when Context is hidden', async () => {
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
   const restCalls = []
+  const effectDeps = []
   const realSetInterval = globalThis.setInterval
   const realClearInterval = globalThis.clearInterval
   globalThis.setInterval = () => 0
   globalThis.clearInterval = () => {}
-  globalThis.__railTestEffect = fn => fn()
+  globalThis.__railTestEffect = (fn, deps) => {
+    effectDeps.push(deps)
+    fn()
+  }
   try {
     const { dir, paneCalls, intervals, state } = await loadPlugin({ shell: 'portal' })
     const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
@@ -528,6 +539,13 @@ test('rail polls /session-stats even when show_session_stats is off, but not whe
     assert.ok(
       restCalls.some(p => p === '/session-stats?session_id=local-abc'),
       'polls /session-stats with the stored id even when show.stats is false'
+    )
+    // The poll effect must re-arm when the focused session or showContext changes.
+    assert.ok(
+      effectDeps.some(
+        deps => Array.isArray(deps) && deps.length === 2 && deps[0] === 'local-abc' && deps[1] === true
+      ),
+      'poll effect deps are [storedSid, showContext]'
     )
 
     // show.context=false: the Context card is gone, so the poll must stop.
@@ -572,6 +590,28 @@ test('Context card total row wraps on narrow rails', async () => {
     node => node.props && node.props.style && node.props.style.flexWrap === 'wrap' && treeText(node.props.children).includes('150k')
   )
   assert.ok(row, 'total row carries flexWrap: wrap')
+})
+
+test('Context card empty-state row wraps on narrow rails', async () => {
+  const { dir, paneCalls } = await loadPlugin({ shell: 'portal' })
+  const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
+  sdk.host.state.focusedUsage = sdk.atom(null)
+  const stats = d => ({ available: true, session_id: 'local-abc', turns: 2, steps: 7, compressions: 3, compressions_source: 'log', ...d })
+  const card = renderContextCard(paneCalls, { stats: stats({}), usage: null })
+  const row = findElement(
+    card.tree,
+    node => node.props && node.props.style && node.props.style.flexWrap === 'wrap' && treeText(node.props.children).includes('暂无数据')
+  )
+  assert.ok(row, 'empty-state row carries flexWrap: wrap')
+})
+
+test('statsForSession drops a payload for another session', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal' })
+  const st = { session_id: 'a', compressions: 2 }
+  assert.equal(mod.statsForSession(st, 'a'), st)
+  assert.equal(mod.statsForSession(st, 'b'), null)
+  assert.equal(mod.statsForSession(null, 'a'), null)
+  assert.equal(mod.statsForSession(st, ''), null)
 })
 
 test('rail order: Context card sits above the Recent actions card, both in card chrome', async () => {

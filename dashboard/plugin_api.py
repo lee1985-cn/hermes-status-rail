@@ -721,8 +721,14 @@ def _safe_float_or_none(value):
 _COMPRESSION_LOG_NAME = re.compile(r"^agent\.log(?:\.\d+)?(?:\.gz)?$")
 _COMPRESSION_LINE = re.compile(
     r"agent\.conversation_compression: context compression done: session=([A-Za-z0-9_.:-]+)"
-    r"(?:[^\n]*?\bmessages=(\d+)->(\d+))?"
 )
+_ROLLBACK_LINE = re.compile(
+    r"Compression rotation aborted and rolled back to the parent session \(([A-Za-z0-9_.:-]+)\)"
+)
+_SPLIT_FAILED_MARK = "Session DB compression split failed"
+# A rotation file older than the newer one by more than this is not contiguous
+# (e.g. a leftover .gz from weeks ago) and must not extend the covered window.
+_LOG_CHAIN_MAX_GAP = 6 * 3600
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _COMPRESSION_MARK = "context compression done"
 _COMPRESSION_LOG_CACHE: dict = {}
@@ -732,49 +738,78 @@ _COMPRESSION_CACHE_MAX = 500
 _COMPRESSION_CACHE_LOCK = threading.Lock()
 
 
-def _parse_compression_log(path: Path) -> tuple[dict, float | None]:
-    """(line-key → session id, first line's timestamp) for one log file.
+def _parse_compression_log(path: Path) -> tuple[dict, float | None, float | None]:
+    """(line-key → session id, first line's timestamp, last line's timestamp).
 
     The stripped line is the key so the merge dedupes the same line seen twice
-    (rotation race, or a leftover .N sitting next to .N.gz). Lines where
-    messages=N->N are rollback no-ops — Hermes logs "done" even when the
-    rotation was rolled back — so they are skipped.
+    (rotation race, or a leftover .N sitting next to .N.gz). Hermes logs "done"
+    even after a rolled-back rotation / failed split, but it logs a WARNING
+    just before that one; a "done" line right after such a warning for the same
+    session (or right after a split failure) is not counted. A messages=N->N
+    line alone is NOT skipped: a manual /compress can legitimately keep the
+    same message count.
     """
     lines: dict = {}
     first_ts = None
+    last_ts = None
+    pending_rollback: set = set()
+    pending_split = False
     if path.suffix == ".gz":
         handle = gzip.open(path, "rt", encoding="utf-8", errors="replace")
     else:
         handle = open(path, "rt", encoding="utf-8", errors="replace")
     with handle:
         for line in handle:
-            if first_ts is None:
-                ts_match = _LOG_TS.match(line)
-                if ts_match:
-                    try:
-                        first_ts = datetime.strptime(
-                            ts_match.group(1), "%Y-%m-%d %H:%M:%S"
-                        ).timestamp()
-                    except Exception:
-                        first_ts = None
+            ts_match = _LOG_TS.match(line)
+            if ts_match:
+                try:
+                    ts = datetime.strptime(ts_match.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+                except Exception:
+                    ts = None
+                if ts is not None:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
+            if "rolled back to the parent session" in line:
+                m = _ROLLBACK_LINE.search(line)
+                if m:
+                    pending_rollback.add(m.group(1))
+                continue
+            if _SPLIT_FAILED_MARK in line:
+                pending_split = True
+                continue
             if _COMPRESSION_MARK not in line:
                 continue
             match = _COMPRESSION_LINE.search(line)
             if not match:
                 continue
-            before, after = match.group(2), match.group(3)
-            if before is not None and after is not None and int(before) == int(after):
+            sid = match.group(1)
+            if sid in pending_rollback:
+                pending_rollback.discard(sid)
                 continue
-            lines[line.strip()] = match.group(1)
-    return lines, first_ts
+            if pending_split:
+                pending_split = False
+                continue
+            lines[line.strip()] = sid
+    return lines, first_ts, last_ts
+
+
+def _log_rotation_rank(name: str) -> int:
+    if name.startswith("agent.log."):
+        digits = name[len("agent.log."):].split(".", 1)[0]
+        return _safe_int(digits, 1)
+    return 0
 
 
 def _compression_log_counts() -> tuple[dict, bool, float | None]:
     """Merged session-id counts over logs/agent.log*, whether any log exists,
-    and the earliest timestamp any retained log starts at.
+    and the start of the *contiguous* retained log window.
 
     Per-file parse results are cached by (inode, mtime_ns, size) so the 5 s
-    poll only re-reads a file after Hermes appends or rotates it.
+    poll only re-reads a file after Hermes appends or rotates it. The coverage
+    window walks agent.log → .1 → .2 … and stops at a missing rank or a time
+    gap, so a leftover agent.log.2.gz from weeks ago cannot hide the gap
+    between it and today's rotations.
     """
     logs = get_hermes_home() / "logs"
     try:
@@ -785,7 +820,7 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
         entries = []
     merged_lines: dict = {}
     any_log = False
-    oldest_ts = None
+    parsed: dict = {}
     prefix = str(logs) + os.sep
     with _COMPRESSION_LOG_LOCK:
         live = {str(p) for p in entries}
@@ -803,10 +838,10 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
             signature = (st.st_ino, st.st_mtime_ns, st.st_size)
             cached = _COMPRESSION_LOG_CACHE.get(key)
             if cached and cached[0] == signature:
-                lines, first_ts = cached[1], cached[2]
+                lines, first_ts, last_ts = cached[1], cached[2], cached[3]
             else:
                 try:
-                    lines, first_ts = _parse_compression_log(path)
+                    lines, first_ts, last_ts = _parse_compression_log(path)
                 except Exception as exc:
                     if _dedupe_fresh(("logparse", path.name, type(exc).__name__)):
                         try:
@@ -816,14 +851,38 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
                         except Exception:
                             pass
                     continue
-                _COMPRESSION_LOG_CACHE[key] = (signature, lines, first_ts)
+                _COMPRESSION_LOG_CACHE[key] = (signature, lines, first_ts, last_ts)
             any_log = True
             merged_lines.update(lines)
-            if first_ts is not None and (oldest_ts is None or first_ts < oldest_ts):
-                oldest_ts = first_ts
+            parsed[path] = (lines, first_ts, last_ts)
     counts: dict = {}
     for sid in merged_lines.values():
         counts[sid] = counts.get(sid, 0) + 1
+
+    by_rank: dict = {}
+    for path in parsed:
+        by_rank.setdefault(_log_rotation_rank(path.name), []).append(path)
+    oldest_ts = None
+    current = by_rank.get(0) or []
+    if current:
+        # Prefer the plain file when both agent.log.N and agent.log.N.gz exist.
+        head = sorted(current, key=lambda p: p.name.endswith(".gz"))[0]
+        chain_first, chain_last = parsed[head][1], parsed[head][2]
+        oldest_ts = chain_first
+        if chain_first is not None:
+            for rank in range(1, len(by_rank) + 100):
+                files = by_rank.get(rank)
+                if not files:
+                    break
+                older = sorted(files, key=lambda p: p.name.endswith(".gz"))[0]
+                o_first, o_last = parsed[older][1], parsed[older][2]
+                if o_first is None or o_last is None or chain_last is None:
+                    break
+                if o_last < chain_first - _LOG_CHAIN_MAX_GAP:
+                    break
+                chain_first = min(chain_first, o_first)
+                chain_last = o_last
+                oldest_ts = chain_first
     return counts, any_log, oldest_ts
 
 
@@ -866,16 +925,26 @@ def _merge_persisted_compressions(counts: dict, lineage: list[str]) -> dict:
         changed = False
         now = time.time()
         totals: dict = {}
-        for sid in lineage:
-            seen = _safe_int(counts.get(sid, 0))
+        # Persist the high-water mark for every session the scan saw, not only
+        # the focused lineage: background channels' compactions would otherwise
+        # be lost once the log rotates out.
+        for sid, raw_seen in counts.items():
+            seen = _safe_int(raw_seen)
+            if seen <= 0:
+                continue
             entry = stored.get(sid) or {}
-            prev = _safe_int(entry.get("count", 0))
-            if seen > prev:
+            if seen > _safe_int(entry.get("count", 0)):
                 stored[sid] = {"count": seen, "at": now}
-                prev = seen
                 changed = True
-            totals[sid] = prev
+        for sid in lineage:
+            totals[sid] = _safe_int((stored.get(sid) or {}).get("count", 0))
         if changed:
+            # Refresh the whole focused lineage so an active long conversation
+            # keeps all its segments at the same freshness and cannot evict its
+            # own oldest segment when the 500-entry cache is trimmed.
+            for sid in lineage:
+                if sid in stored:
+                    stored[sid]["at"] = now
             try:
                 items = sorted(
                     stored.items(), key=lambda kv: kv[1].get("at", 0.0), reverse=True
@@ -918,7 +987,7 @@ def _compression_lineage(con, sid: str) -> list[str]:
             return None
         return dict(zip(wanted, raw)) if raw else None
 
-    def is_fork(row) -> bool:
+    def is_fork(row, include_reset: bool = True) -> bool:
         if (row.get("source") or "") == "tool":
             return True
         cfg = row.get("model_config")
@@ -929,7 +998,9 @@ def _compression_lineage(con, sid: str) -> list[str]:
                 return False
         if not isinstance(cfg, dict):
             return False
-        markers = (cfg.get("_branched_from"), cfg.get("_delegate_from"), cfg.get("_reset_from"))
+        markers = (cfg.get("_branched_from"), cfg.get("_delegate_from"))
+        if include_reset:
+            markers += (cfg.get("_reset_from"),)
         parent_id = row.get("parent_session_id")
         return (parent_id in markers) if parent_id else any(m is not None for m in markers)
 
@@ -941,7 +1012,11 @@ def _compression_lineage(con, sid: str) -> list[str]:
         return bool(parent and parent.get("end_reason") == "compression")
 
     me = load(sid)
-    if me is None or is_fork(me):
+    # Mirrors Hermes get_compression_lineage: a branch/delegate/tool row is its
+    # own conversation, but a /new reset root still walks its own downward
+    # compression chain (the upward walk stops because is_compression_child
+    # treats reset children as forks).
+    if me is None or is_fork(me, include_reset=False):
         return [sid]
     root = me
     ancestors = {sid}
@@ -991,6 +1066,15 @@ def _lineage_started_at(con, ids: list[str]):
         return _safe_float_or_none(row[0]) if row else None
     except Exception:
         return None
+
+
+def _messages_has_summary_column(con) -> bool:
+    try:
+        return any(
+            row[1] == "_compressed_summary" for row in con.execute("PRAGMA table_info(messages)").fetchall()
+        )
+    except Exception:
+        return False
 
 
 def _summary_compression_rows(con, ids: list[str]) -> int:
@@ -1055,12 +1139,33 @@ def _session_stats(session_id: str) -> dict:
             compressions = summary_total
             compressions_source = "summary"
         lineage_started = _lineage_started_at(con, lineage)
-        compressions_partial = bool(
-            compressions_source == "log"
-            and oldest_log_ts is not None
+        has_summary_col = _messages_has_summary_column(con)
+        never_compressed = log_total == 0 and summary_total == 0 and len(lineage) == 1
+        if compressions_source == "log" and never_compressed and has_summary_col:
+            # Every committed compaction writes a _compressed_summary row (and
+            # a rotation grows the lineage), so this conversation provably
+            # never compressed — an old conversation must not be flagged "~0".
+            compressions_partial = False
+        else:
+            compressions_partial = bool(
+                compressions_source == "log"
+                and (
+                    oldest_log_ts is None
+                    or (lineage_started is not None and lineage_started < oldest_log_ts - 60)
+                )
+            )
+        if (
+            not has_summary_col
+            and log_total == 0
             and lineage_started is not None
+            and oldest_log_ts is not None
             and lineage_started < oldest_log_ts - 60
-        )
+        ):
+            # Legacy store with no summary column and logs that do not reach
+            # back to this conversation: nothing trustworthy to show.
+            compressions = 0
+            compressions_source = "none"
+            compressions_partial = False
         return {
             "available": True,
             "session_id": sid,

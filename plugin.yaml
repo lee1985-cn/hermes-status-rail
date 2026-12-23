@@ -70,7 +70,7 @@ config_schema:
     type: bool
     default: true
     label: Session stats
-    description: Show the session row (turns / tool steps / elapsed) in the Context card. Needs the profile session store; hidden automatically when unavailable. The compaction count does not depend on this switch.
+    description: Show the session row (turns / tool steps / elapsed) in the Context card. Needs the profile session store; hidden automatically when unavailable. The compaction count does not depend on this switch; while the Context card is shown it still polls /session-stats every 5 s — turn off show_context to stop that.
   show_todos:
     type: bool
     default: true

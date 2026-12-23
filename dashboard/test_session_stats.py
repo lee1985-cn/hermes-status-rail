@@ -54,6 +54,7 @@ class SessionStatsTests(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(self.home)
         plugin_api._cache.update(at=0.0, cfg=None)
         getattr(plugin_api, "_COMPRESSION_LOG_CACHE", {}).clear()
+        getattr(plugin_api, "_STATS_MISS_SEEN", {}).clear()
 
         self.db = self.home / "state.db"
         con = sqlite3.connect(self.db)
@@ -85,6 +86,7 @@ class SessionStatsTests(unittest.TestCase):
         else:
             os.environ["HERMES_HOME"] = self._prev_home
         getattr(plugin_api, "_COMPRESSION_LOG_CACHE", {}).clear()
+        getattr(plugin_api, "_STATS_MISS_SEEN", {}).clear()
         self._tmp.cleanup()
 
     def _get(self, sid: str):
@@ -327,17 +329,29 @@ class SessionStatsTests(unittest.TestCase):
             self.assertEqual(child["lineage_size"], 1, sid)
             self.assertEqual(child["compressions"], 1, sid)
 
-    def test_rollback_noop_lines_are_not_counted(self) -> None:
+    def test_rollback_warning_skips_done_but_same_length_real_counts(self) -> None:
         self._add_chain()
+        warning = (
+            "2026-12-22 23:00:00,980 WARNING [s-now] agent.conversation_compression: "
+            "Compression rotation aborted and rolled back to the parent session (s-now): boom\n"
+        )
+        split_failed = (
+            "2026-12-22 23:00:03,980 WARNING [s-now] agent.conversation_compression: "
+            "Session DB compression split failed — new session will NOT be indexed: boom\n"
+        )
         self._write_logs(
             {
-                "agent.log": self._line("s-now", (120, 120))
-                + self._line("s-now", (211, 96))
-                + self._line("s-now", (211, 96), ts="2026-12-22 23:05:00")
+                "agent.log": warning
+                + self._line("s-now", (120, 120), ts="2026-12-22 23:00:01")
+                + self._line("s-now", (211, 96), ts="2026-12-22 23:00:02")
+                # A manual /compress can legitimately keep the same count.
+                + self._line("s-now", (4, 4), ts="2026-12-22 23:00:04")
+                + split_failed
+                + self._line("s-now", (5, 5), ts="2026-12-22 23:00:05")
             }
         )
-        # The N->N rollback line is skipped; the two real lines (distinct
-        # timestamps) both count.
+        # Skipped: the N->N line right after the rollback WARNING, and the one
+        # right after the split-failure WARNING. Counted: the two real lines.
         self.assertEqual(self._get("s-now").json()["compressions"], 2)
 
     def test_duplicate_line_across_rotations_counts_once(self) -> None:
@@ -385,6 +399,7 @@ class SessionStatsTests(unittest.TestCase):
         self.assertEqual(body["compressions"], 2)
         self.assertEqual(body["compressions_log"], 2)
         self.assertEqual(body["compressions_source"], "log")
+        self.assertEqual(body["compressions_partial"], True)
         # A fresh log that only shows one line must not lower the high-water mark.
         (logs / "agent.log").write_text(self._line("s-now", (230, 105)), encoding="utf-8")
         self.assertEqual(self._get("s-now").json()["compressions"], 2)
@@ -424,13 +439,166 @@ class SessionStatsTests(unittest.TestCase):
         self.assertEqual(body["compressions_source"], "log")
         self.assertEqual(body["compressions_partial"], True)
 
+    def test_old_never_compressed_conversation_is_not_flagged_approximate(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "INSERT INTO sessions (id, started_at, ended_at, end_reason)"
+            " VALUES ('s-oldchat', 100.0, 200.0, 'session_reset')"
+        )
+        con.commit()
+        con.close()
+        self._write_logs({"agent.log": self._line("s-other", (9, 4))})
+        body = self._get("s-oldchat").json()
+        self.assertEqual(body["compressions"], 0)
+        self.assertEqual(body["compressions_source"], "log")
+        # Summary column exists, no summary rows, single segment → provably no
+        # compaction ever, so not "~0 (may undercount)".
+        self.assertEqual(body["compressions_partial"], False)
+
+    def test_legacy_store_without_summary_column_hides_unknown_count(self) -> None:
+        legacy_home = self.home / "legacy2"
+        legacy_home.mkdir()
+        (legacy_home / "logs").mkdir()
+        (legacy_home / "logs" / "agent.log").write_text(
+            self._line("s-other", (9, 4)), encoding="utf-8"
+        )
+        db = legacy_home / "state.db"
+        con = sqlite3.connect(db)
+        con.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL NOT NULL,"
+            " last_activity_at REAL, ended_at REAL, message_count INTEGER, tool_call_count INTEGER,"
+            " api_call_count INTEGER);"
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT);"
+            "INSERT INTO sessions VALUES ('local-old', 1.0, 2.0, NULL, 1, 2, 3);"
+        )
+        con.commit()
+        con.close()
+        os.environ["HERMES_HOME"] = str(legacy_home)
+        plugin_api._cache.update(at=0.0, cfg=None)
+        plugin_api._COMPRESSION_LOG_CACHE.clear()
+        try:
+            body = self._get("local-old").json()
+        finally:
+            os.environ["HERMES_HOME"] = str(self.home)
+            plugin_api._cache.update(at=0.0, cfg=None)
+        self.assertTrue(body["available"])
+        self.assertEqual(body["compressions"], 0)
+        self.assertEqual(body["compressions_source"], "none")
+
+    def test_contiguous_log_window_ignores_legacy_gz_gap(self) -> None:
+        self._add_chain()
+        self._write_logs(
+            {
+                "agent.log": self._line("s-now", (211, 96), ts="2026-12-23 10:00:00"),
+                "agent.log.1": self._line("s-mid", (200, 90), ts="2026-12-23 08:00:00"),
+                # Legacy leftover from weeks ago, no .2/.3 bridging it.
+                "agent.log.2.gz": self._line("s-old", (190, 80), ts="2026-11-03 21:00:00"),
+            }
+        )
+        _, _, oldest = plugin_api._compression_log_counts()
+        self.assertEqual(
+            datetime.fromtimestamp(oldest), datetime(2026, 12, 23, 8, 0, 0)
+        )
+        body = self._get("s-now").json()
+        # The lineage started at 09:00, after the contiguous window starts at
+        # 08:00 → fully covered, not partial (the Nov .gz must not fool it).
+        self.assertEqual(body["compressions_partial"], False)
+
+    def test_cache_trim_keeps_active_lineage_and_stores_all_seen_sessions(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at, parent_session_id, end_reason)"
+            " VALUES (?, ?, ?, ?)",
+            [("s-root", 10.0, None, "compression"), ("s-tip", 20.0, "s-root", None)],
+        )
+        con.commit()
+        con.close()
+        cache = self.home / "plugin-data" / "hermes-status-rail" / "compressions.json"
+        cache.parent.mkdir(parents=True)
+        stored = {"s-root": {"count": 2, "at": 1.0}, "s-tip": {"count": 2, "at": 1.0}}
+        for i in range(600):
+            stored[f"other-{i}"] = {"count": 1, "at": 1_700_000_000.0}
+        cache.write_text(json.dumps({"sessions": stored}), encoding="utf-8")
+        self._write_logs(
+            {
+                "agent.log": self._line("s-tip", (300, 100))
+                + self._line("s-tip", (310, 105), ts="2026-12-22 23:01:00")
+                + self._line("s-tip", (320, 110), ts="2026-12-22 23:02:00")
+                + self._line("s-bg", (50, 20))
+                + self._line("s-bg", (60, 25), ts="2026-12-22 23:05:00")
+            }
+        )
+        body = self._get("s-tip").json()
+        self.assertEqual(body["compressions"], 5)  # root 2 + tip (2 → 3)
+        saved = json.loads(cache.read_text(encoding="utf-8"))["sessions"]
+        self.assertEqual(saved["s-root"]["count"], 2, "old lineage segment must survive the trim")
+        self.assertEqual(saved["s-tip"]["count"], 3)
+        self.assertEqual(saved["s-bg"]["count"], 2, "background session high-water mark persisted")
+
+    def test_reset_root_keeps_its_compression_chain(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at, parent_session_id, end_reason, model_config)"
+            " VALUES (?, ?, ?, ?, ?)",
+            [
+                ("old", 10.0, None, "session_reset", None),
+                ("r", 20.0, "old", "compression", json.dumps({"_reset_from": "old"})),
+                ("c", 30.0, "r", None, None),
+            ],
+        )
+        con.commit()
+        con.close()
+        self._write_logs(
+            {
+                "agent.log": self._line("r", (100, 50))
+                + self._line("c", (120, 60), ts="2026-12-22 23:05:00")
+            }
+        )
+        root = self._get("r").json()
+        self.assertEqual(root["lineage_size"], 2)
+        self.assertEqual(root["compressions"], 2)
+        self.assertEqual(self._get("c").json()["lineage_size"], 2)
+
+    def test_inherited_fork_marker_points_at_grandparent_not_parent(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at, parent_session_id, end_reason, model_config)"
+            " VALUES (?, ?, ?, ?, ?)",
+            [
+                ("p", 10.0, None, None, None),
+                ("d", 20.0, "p", "compression", json.dumps({"_delegate_from": "p"})),
+                # Compression continuation copies model_config, so the marker
+                # still names the grandparent p, not its own parent d.
+                ("c", 30.0, "d", None, json.dumps({"_delegate_from": "p"})),
+            ],
+        )
+        con.commit()
+        con.close()
+        self._write_logs(
+            {
+                "agent.log": self._line("d", (100, 50))
+                + self._line("c", (120, 60), ts="2026-12-22 23:05:00")
+            }
+        )
+        tip = self._get("c").json()
+        self.assertEqual(tip["lineage_size"], 2)
+        self.assertEqual(tip["compressions"], 2)
+        # The delegate root itself is its own conversation start (Hermes
+        # get_compression_lineage returns [d] for a fork root).
+        self.assertEqual(self._get("d").json()["lineage_size"], 1)
+
     def test_corrupt_gz_log_is_skipped_not_fatal(self) -> None:
         self._add_chain()
         logs = self.home / "logs"
         logs.mkdir()
         (logs / "agent.log").write_text(self._line("s-now", (211, 96)), encoding="utf-8")
         (logs / "agent.log.2.gz").write_bytes(b"not gzip at all")
-        body = self._get("s-now").json()
+        with self.assertLogs(plugin_api.logger, level="INFO") as captured:
+            body = self._get("s-now").json()
+        self.assertTrue(
+            any("compression log skipped: agent.log.2.gz" in line for line in captured.output),
+            captured.output,
+        )
         self.assertTrue(body["available"])
         self.assertEqual(body["compressions"], 1)
         self.assertEqual(body["compressions_source"], "log")
