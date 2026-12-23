@@ -741,6 +741,63 @@ class SessionStatsTests(unittest.TestCase):
         second = cache_file.stat()
         self.assertEqual(second.st_ino, first.st_ino)
 
+    def test_focused_lineage_survives_trim_when_log_exceeds_max_sessions(self) -> None:
+        self._add_chain()
+        # Background sessions are scanned first, so every entry gets the same
+        # `at` and the focused lineage (added last) is the first thing the
+        # 500-entry trim drops.
+        lines = "".join(
+            self._line(f"s-bg-{i}", (200 + i, 90 + i)) for i in range(600)
+        )
+        lines += (
+            self._line("s-old", (190, 80))
+            + self._line("s-mid", (200, 90))
+            + self._line("s-now", (211, 96))
+        )
+        self._write_logs({"agent.log": lines})
+        cache_file = self.home / "plugin-data" / "hermes-status-rail" / "compressions.json"
+
+        first = self._get("s-now").json()
+        self.assertEqual(first["compressions"], 3)
+        self.assertEqual(first["lineage_size"], 3)
+        self.assertEqual(first["compressions_partial"], False)
+
+        # Round 2 re-writes the trimmed lineage back into the cache and must
+        # still report the same total.
+        second = self._get("s-now").json()
+        self.assertEqual(second["compressions"], 3)
+        self.assertEqual(second["lineage_size"], 3)
+        saved = json.loads(cache_file.read_text(encoding="utf-8"))["sessions"]
+        for sid in ("s-old", "s-mid", "s-now"):
+            self.assertIn(sid, saved)
+        stable = cache_file.stat()
+
+        # Round 3: lineage is now persisted and unchanged → no rewrite.
+        third = self._get("s-now").json()
+        self.assertEqual(third["compressions"], 3)
+        self.assertEqual(cache_file.stat().st_ino, stable.st_ino)
+
+    def test_two_same_second_split_failures_each_suppress_own_done(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO sessions (id, started_at) VALUES ('s-a', 100.0)")
+        con.commit()
+        con.close()
+        split = (
+            "2026-12-23 10:00:00,000 WARNING [s-a] agent.conversation_compression: "
+            "Session DB compression split failed — new session will NOT be indexed: boom\n"
+        )
+        # Two independent failed attempts in the same second, each followed by
+        # its own done line: both done lines must be skipped.
+        self._write_logs(
+            {
+                "agent.log": split
+                + self._line("s-a", (100, 50), ts="2026-12-23 10:00:00")
+                + split
+                + self._line("s-a", (110, 55), ts="2026-12-23 10:00:00")
+            }
+        )
+        self.assertEqual(self._get("s-a").json()["compressions"], 0)
+
     def test_legacy_schema_without_lineage_columns_still_answers(self) -> None:
         legacy_home = self.home / "legacy"
         legacy_home.mkdir()

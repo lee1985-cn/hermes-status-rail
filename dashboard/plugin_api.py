@@ -808,7 +808,7 @@ def _resolve_compression_events(parsed: dict, order: list) -> dict:
     session's compaction or a much later real one is never swallowed.
     """
     lines: dict = {}
-    pending: list = []  # unique (kind, sid|None, ts) still waiting for a done
+    pending: list = []  # (kind, sid|None, ts) still waiting for a done
 
     def prune(ts):
         if ts is None:
@@ -825,9 +825,10 @@ def _resolve_compression_events(parsed: dict, order: list) -> dict:
             if kind != "done":
                 ts = event[2]
                 prune(ts)
-                item = (kind, event[1], ts)
-                if item not in pending:
-                    pending.append(item)
+                # Do not collapse identical (kind, sid, ts): two independent
+                # failures can land in the same second, and each one needs its
+                # own pending entry to suppress its own "done" line.
+                pending.append((kind, event[1], ts))
                 continue
             _, key, sid, ts = event
             prune(ts)
@@ -906,18 +907,21 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
                 _COMPRESSION_LOG_CACHE[key] = (signature, events, first_ts, last_ts)
             any_log = True
             parsed[path] = (events, first_ts, last_ts)
-    order = sorted(
-        parsed,
-        key=lambda p: (-_log_rotation_rank(p.name), p.name.endswith(".gz"), p.name),
-    )
+    by_rank: dict = {}
+    for path in parsed:
+        by_rank.setdefault(_log_rotation_rank(path.name), []).append(path)
+    order: list = []
+    for rank in sorted(by_rank, reverse=True):
+        files = by_rank[rank]
+        # agent.log.N and agent.log.N.gz are two copies of the same rotation;
+        # replaying both would turn every warning in that file into two
+        # pending entries and swallow a later real "done".
+        plain = [p for p in files if not p.name.endswith(".gz")]
+        order.extend(sorted(plain if plain else files, key=lambda p: p.name))
     merged_lines = _resolve_compression_events(parsed, order)
     counts: dict = {}
     for sid in merged_lines.values():
         counts[sid] = counts.get(sid, 0) + 1
-
-    by_rank: dict = {}
-    for path in parsed:
-        by_rank.setdefault(_log_rotation_rank(path.name), []).append(path)
     oldest_ts = None
     current = by_rank.get(0) or []
     if current:
@@ -988,6 +992,7 @@ def _merge_persisted_compressions(counts: dict, lineage: list[str]) -> dict:
         # be lost once the log rotates out. A session that was trimmed out of
         # the cache must not be re-added on every poll unless its count grew.
         seen_now = set()
+        lineage_set = set(lineage)
         for sid, raw_seen in counts.items():
             seen = _safe_int(raw_seen)
             if seen <= 0:
@@ -995,7 +1000,11 @@ def _merge_persisted_compressions(counts: dict, lineage: list[str]) -> dict:
             seen_now.add(sid)
             entry = stored.get(sid)
             if entry is None:
-                if seen > _safe_int(last_seen.get(sid, 0)):
+                # Focused lineage is exempt from the last_seen suppression:
+                # when the cache is full its segments can be trimmed right
+                # after being added, and without a re-write the next poll
+                # would read their counts as 0.
+                if sid in lineage_set or seen > _safe_int(last_seen.get(sid, 0)):
                     stored[sid] = {"count": seen, "at": now}
                     changed = True
             elif seen > _safe_int(entry.get("count", 0)):
@@ -1007,7 +1016,10 @@ def _merge_persisted_compressions(counts: dict, lineage: list[str]) -> dict:
             if sid not in seen_now:
                 last_seen.pop(sid, None)
         for sid in lineage:
-            totals[sid] = _safe_int((stored.get(sid) or {}).get("count", 0))
+            # Never report less than this scan actually saw, even if the
+            # persisted entry was trimmed or not yet written.
+            stored_count = _safe_int((stored.get(sid) or {}).get("count", 0))
+            totals[sid] = max(stored_count, _safe_int(counts.get(sid, 0)))
         if changed:
             # Refresh the whole focused lineage so an active long conversation
             # keeps all its segments at the same freshness and cannot evict its
