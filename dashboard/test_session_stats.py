@@ -54,6 +54,7 @@ class SessionStatsTests(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(self.home)
         plugin_api._cache.update(at=0.0, cfg=None)
         getattr(plugin_api, "_COMPRESSION_LOG_CACHE", {}).clear()
+        getattr(plugin_api, "_COMPRESSION_LAST_SEEN", {}).clear()
         getattr(plugin_api, "_STATS_MISS_SEEN", {}).clear()
 
         self.db = self.home / "state.db"
@@ -86,6 +87,7 @@ class SessionStatsTests(unittest.TestCase):
         else:
             os.environ["HERMES_HOME"] = self._prev_home
         getattr(plugin_api, "_COMPRESSION_LOG_CACHE", {}).clear()
+        getattr(plugin_api, "_COMPRESSION_LAST_SEEN", {}).clear()
         getattr(plugin_api, "_STATS_MISS_SEEN", {}).clear()
         self._tmp.cleanup()
 
@@ -608,6 +610,136 @@ class SessionStatsTests(unittest.TestCase):
         self.assertTrue(body["available"])
         self.assertEqual(body["compressions"], 0)
         self.assertEqual(body["compressions_source"], "none")
+
+    def test_sibling_compression_children_keep_focused_ancestor_lineage(self) -> None:
+        # A parent can end up with two compression children (rollback then a new
+        # compression, or resuming an older segment). Focusing the later branch
+        # must keep the ancestor counts, not fall back to [sid].
+        started = datetime(2026, 12, 23, 9, 0, 0).timestamp()
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at, parent_session_id, end_reason)"
+            " VALUES (?, ?, ?, ?)",
+            [
+                ("s-root", started, None, "compression"),
+                ("s-early", started + 600, "s-root", "compression"),
+                ("s-early2", started + 660, "s-early", None),
+                ("s-late", started + 3600, "s-root", "compression"),
+                ("s-late2", started + 3660, "s-late", None),
+            ],
+        )
+        con.commit()
+        con.close()
+        self._write_logs(
+            {
+                "agent.log": self._line("s-root", (150, 70))
+                + self._line("s-early", (160, 75))
+                + self._line("s-early", (170, 80))
+                + self._line("s-late", (180, 85))
+                + self._line("s-late2", (190, 90)),
+            }
+        )
+        # Focus the tip of the later branch: root → late → late2.
+        late = self._get("s-late2").json()
+        self.assertEqual(late["lineage_size"], 3)
+        self.assertEqual(late["compressions"], 3)
+        self.assertEqual(late["compressions_partial"], False)
+        # Focusing a middle node still includes its ancestors and its own tip.
+        mid = self._get("s-late").json()
+        self.assertEqual(mid["lineage_size"], 3)
+        self.assertEqual(mid["compressions"], 3)
+        # The earlier sibling branch sees its own chain only.
+        early = self._get("s-early2").json()
+        self.assertEqual(early["lineage_size"], 3)
+        self.assertEqual(early["compressions"], 3)
+
+    def test_split_warning_is_scoped_to_its_session(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at) VALUES (?, ?)",
+            [("s-a", 100.0), ("s-b", 100.0)],
+        )
+        con.commit()
+        con.close()
+        split_a = (
+            "2026-12-23 10:00:00,000 WARNING [s-a] agent.conversation_compression: "
+            "Session DB compression split failed — new session will NOT be indexed: boom\n"
+        )
+        self._write_logs(
+            {
+                "agent.log": split_a
+                + self._line("s-b", (100, 50), ts="2026-12-23 10:00:01")
+                # A's failed attempt right after its warning must be skipped.
+                + self._line("s-a", (110, 55), ts="2026-12-23 10:00:02")
+                # A later real compaction still counts.
+                + self._line("s-a", (120, 60), ts="2026-12-23 10:00:10")
+            }
+        )
+        self.assertEqual(self._get("s-b").json()["compressions"], 1)
+        self.assertEqual(self._get("s-a").json()["compressions"], 1)
+
+    def test_pending_warning_expires(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at) VALUES (?, ?)",
+            [("s-a", 100.0), ("s-b", 100.0)],
+        )
+        con.commit()
+        con.close()
+        rollback_a = (
+            "2026-12-23 10:00:00,000 WARNING [s-a] agent.conversation_compression: "
+            "Compression rotation aborted and rolled back to the parent session (s-a): boom\n"
+        )
+        rollback_b = (
+            "2026-12-23 10:00:00,000 WARNING [s-b] agent.conversation_compression: "
+            "Compression rotation aborted and rolled back to the parent session (s-b): boom\n"
+        )
+        self._write_logs(
+            {
+                "agent.log": rollback_a
+                + rollback_b
+                + self._line("s-b", (100, 50), ts="2026-12-23 10:00:05")
+                # Ten minutes later this is a fresh attempt, not the rolled-back one.
+                + self._line("s-a", (120, 60), ts="2026-12-23 10:10:00")
+            }
+        )
+        self.assertEqual(self._get("s-b").json()["compressions"], 0)
+        self.assertEqual(self._get("s-a").json()["compressions"], 1)
+
+    def test_pending_warning_crosses_rotation_boundary(self) -> None:
+        self._add_chain()
+        warning = (
+            "2026-12-23 09:30:00,000 WARNING [s-now] agent.conversation_compression: "
+            "Session DB compression split failed — new session will NOT be indexed: boom\n"
+        )
+        self._write_logs(
+            {
+                "agent.log.1": self._line("s-mid", (200, 90), ts="2026-12-23 09:20:00")
+                + warning,
+                "agent.log": self._line("s-now", (211, 96), ts="2026-12-23 09:30:01"),
+            }
+        )
+        body = self._get("s-now").json()
+        # s-mid's real line counts; s-now's done line right after the warning
+        # that sat at the tail of the previous rotation does not.
+        self.assertEqual(body["compressions"], 1)
+
+    def test_cache_not_rewritten_when_log_window_exceeds_max_sessions(self) -> None:
+        lines = "".join(
+            self._line(f"s-bg-{i}", (200 + i, 90 + i)) for i in range(600)
+        )
+        self._write_logs({"agent.log": lines})
+        self.assertEqual(self._get("local-active").json()["compressions"], 0)
+        cache_file = self.home / "plugin-data" / "hermes-status-rail" / "compressions.json"
+        self.assertTrue(cache_file.is_file())
+        first = cache_file.stat()
+        saved = json.loads(cache_file.read_text(encoding="utf-8"))["sessions"]
+        self.assertEqual(len(saved), plugin_api._COMPRESSION_CACHE_MAX)
+        # Second poll sees the same counts: no rewrite (same inode) and the
+        # 500-entry trim stays stable.
+        self._get("local-active")
+        second = cache_file.stat()
+        self.assertEqual(second.st_ino, first.st_ino)
 
     def test_legacy_schema_without_lineage_columns_still_answers(self) -> None:
         legacy_home = self.home / "legacy"

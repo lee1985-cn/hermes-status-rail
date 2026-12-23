@@ -730,30 +730,37 @@ _SPLIT_FAILED_MARK = "Session DB compression split failed"
 # (e.g. a leftover .gz from weeks ago) and must not extend the covered window.
 _LOG_CHAIN_MAX_GAP = 6 * 3600
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+_LOG_SESSION_PREFIX = re.compile(r"^[^\[]*\[([A-Za-z0-9_.:-]+)\]")
+# A warning only applies to the "done" line emitted by the same commit attempt;
+# anything later than this is a new, legitimate compaction.
+_PENDING_WARN_TTL = 30.0
 _COMPRESSION_MARK = "context compression done"
 _COMPRESSION_LOG_CACHE: dict = {}
 _COMPRESSION_LOG_LOCK = threading.Lock()
 _COMPRESSION_CACHE_FILE = "compressions.json"
 _COMPRESSION_CACHE_MAX = 500
 _COMPRESSION_CACHE_LOCK = threading.Lock()
+# Per-cache-path memory of the counts already accounted for by a scan. Without
+# it, sessions evicted by the 500-entry trim look "new" on every 5 s poll and
+# rewrite compressions.json forever when the log window holds >500 sessions.
+_COMPRESSION_LAST_SEEN: dict = {}
 
 
-def _parse_compression_log(path: Path) -> tuple[dict, float | None, float | None]:
-    """(line-key → session id, first line's timestamp, last line's timestamp).
+def _parse_compression_log(path: Path) -> tuple[list, float | None, float | None]:
+    """(events, first line's timestamp, last line's timestamp).
 
-    The stripped line is the key so the merge dedupes the same line seen twice
-    (rotation race, or a leftover .N sitting next to .N.gz). Hermes logs "done"
-    even after a rolled-back rotation / failed split, but it logs a WARNING
-    just before that one; a "done" line right after such a warning for the same
-    session (or right after a split failure) is not counted. A messages=N->N
-    line alone is NOT skipped: a manual /compress can legitimately keep the
-    same message count.
+    Events are emitted in file order and resolved across rotation files by
+    `_resolve_compression_events`: a "rolled back" / "split failed" WARNING
+    only suppresses the matching "done" line for the same session within
+    `_PENDING_WARN_TTL`, and the warning may sit at the tail of the previous
+    rotation while its "done" lands at the head of the next file. Hermes logs
+    "done" even after a rolled-back rotation / failed split, but it logs a
+    WARNING just before that one. A messages=N->N line alone is NOT skipped: a
+    manual /compress can legitimately keep the same message count.
     """
-    lines: dict = {}
+    events: list = []
     first_ts = None
     last_ts = None
-    pending_rollback: set = set()
-    pending_split = False
     if path.suffix == ".gz":
         handle = gzip.open(path, "rt", encoding="utf-8", errors="replace")
     else:
@@ -770,28 +777,73 @@ def _parse_compression_log(path: Path) -> tuple[dict, float | None, float | None
                     if first_ts is None:
                         first_ts = ts
                     last_ts = ts
+            else:
+                ts = None
             if "rolled back to the parent session" in line:
                 m = _ROLLBACK_LINE.search(line)
                 if m:
-                    pending_rollback.add(m.group(1))
+                    events.append(("rollback", m.group(1), ts))
                 continue
             if _SPLIT_FAILED_MARK in line:
-                pending_split = True
+                # This warning carries no session id in its text; the log
+                # prefix does ([<session_id>]). Without one it stays a
+                # wildcard for the next done line.
+                sm = _LOG_SESSION_PREFIX.match(line)
+                events.append(("split", sm.group(1) if sm else None, ts))
                 continue
             if _COMPRESSION_MARK not in line:
                 continue
             match = _COMPRESSION_LINE.search(line)
             if not match:
                 continue
-            sid = match.group(1)
-            if sid in pending_rollback:
-                pending_rollback.discard(sid)
+            events.append(("done", line.strip(), match.group(1), ts))
+    return events, first_ts, last_ts
+
+
+def _resolve_compression_events(parsed: dict, order: list) -> dict:
+    """Resolve done/warning events from files in chronological order.
+
+    Pending warnings are scoped to a session id (wildcard only when the log
+    line had no prefix) and expire after `_PENDING_WARN_TTL`, so an unrelated
+    session's compaction or a much later real one is never swallowed.
+    """
+    lines: dict = {}
+    pending: list = []  # unique (kind, sid|None, ts) still waiting for a done
+
+    def prune(ts):
+        if ts is None:
+            return
+        pending[:] = [
+            item for item in pending
+            if item[2] is None or ts - item[2] <= _PENDING_WARN_TTL
+        ]
+
+    for path in order:
+        events = parsed[path][0]
+        for event in events:
+            kind = event[0]
+            if kind != "done":
+                ts = event[2]
+                prune(ts)
+                item = (kind, event[1], ts)
+                if item not in pending:
+                    pending.append(item)
                 continue
-            if pending_split:
-                pending_split = False
+            _, key, sid, ts = event
+            prune(ts)
+            matched = None
+            for i, (_kind, psid, pts) in enumerate(pending):
+                if psid is not None and psid != sid:
+                    continue
+                if pts is not None and ts is not None and ts - pts > _PENDING_WARN_TTL:
+                    continue
+                matched = i
+                break
+            if matched is not None:
+                pending.pop(matched)
                 continue
-            lines[line.strip()] = sid
-    return lines, first_ts, last_ts
+            lines[key] = sid
+    return lines
 
 
 def _log_rotation_rank(name: str) -> int:
@@ -838,10 +890,10 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
             signature = (st.st_ino, st.st_mtime_ns, st.st_size)
             cached = _COMPRESSION_LOG_CACHE.get(key)
             if cached and cached[0] == signature:
-                lines, first_ts, last_ts = cached[1], cached[2], cached[3]
+                events, first_ts, last_ts = cached[1], cached[2], cached[3]
             else:
                 try:
-                    lines, first_ts, last_ts = _parse_compression_log(path)
+                    events, first_ts, last_ts = _parse_compression_log(path)
                 except Exception as exc:
                     if _dedupe_fresh(("logparse", path.name, type(exc).__name__)):
                         try:
@@ -851,10 +903,14 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
                         except Exception:
                             pass
                     continue
-                _COMPRESSION_LOG_CACHE[key] = (signature, lines, first_ts, last_ts)
+                _COMPRESSION_LOG_CACHE[key] = (signature, events, first_ts, last_ts)
             any_log = True
-            merged_lines.update(lines)
-            parsed[path] = (lines, first_ts, last_ts)
+            parsed[path] = (events, first_ts, last_ts)
+    order = sorted(
+        parsed,
+        key=lambda p: (-_log_rotation_rank(p.name), p.name.endswith(".gz"), p.name),
+    )
+    merged_lines = _resolve_compression_events(parsed, order)
     counts: dict = {}
     for sid in merged_lines.values():
         counts[sid] = counts.get(sid, 0) + 1
@@ -920,22 +976,36 @@ def _merge_persisted_compressions(counts: dict, lineage: list[str]) -> dict:
     persisted max a long conversation's count would shrink as old lines rotate
     out. Only this plugin's own data dir is written, and only on increases.
     """
+    cache_key = str(_compression_cache_path())
     with _COMPRESSION_CACHE_LOCK:
         stored = _load_compression_cache()
         changed = False
         now = time.time()
         totals: dict = {}
+        last_seen = _COMPRESSION_LAST_SEEN.setdefault(cache_key, {})
         # Persist the high-water mark for every session the scan saw, not only
         # the focused lineage: background channels' compactions would otherwise
-        # be lost once the log rotates out.
+        # be lost once the log rotates out. A session that was trimmed out of
+        # the cache must not be re-added on every poll unless its count grew.
+        seen_now = set()
         for sid, raw_seen in counts.items():
             seen = _safe_int(raw_seen)
             if seen <= 0:
                 continue
-            entry = stored.get(sid) or {}
-            if seen > _safe_int(entry.get("count", 0)):
+            seen_now.add(sid)
+            entry = stored.get(sid)
+            if entry is None:
+                if seen > _safe_int(last_seen.get(sid, 0)):
+                    stored[sid] = {"count": seen, "at": now}
+                    changed = True
+            elif seen > _safe_int(entry.get("count", 0)):
                 stored[sid] = {"count": seen, "at": now}
                 changed = True
+            if seen > _safe_int(last_seen.get(sid, 0)):
+                last_seen[sid] = seen
+        for sid in list(last_seen):
+            if sid not in seen_now:
+                last_seen.pop(sid, None)
         for sid in lineage:
             totals[sid] = _safe_int((stored.get(sid) or {}).get("count", 0))
         if changed:
@@ -1018,19 +1088,27 @@ def _compression_lineage(con, sid: str) -> list[str]:
     # treats reset children as forks).
     if me is None or is_fork(me, include_reset=False):
         return [sid]
-    root = me
-    ancestors = {sid}
+    # Walk up from the focused session to its conversation root. The lineage is
+    # anchored on the focused session: ancestors + sid + sid's own downward
+    # chain. Walking down from the root instead would greedily follow the
+    # earliest compression child and, when a parent has two (rollback then
+    # re-compress, or resuming an older segment), pick the sibling branch and
+    # drop every ancestor count for the focused session.
+    chain = [sid]
+    seen = {sid}
+    current = me
     for _ in range(128):
-        if not is_compression_child(root):
+        if not is_compression_child(current):
             break
-        parent = load(root.get("parent_session_id"))
-        if not parent or parent.get("id") in ancestors:
+        parent = load(current.get("parent_session_id"))
+        if not parent or parent.get("id") in seen:
             break
-        ancestors.add(parent.get("id"))
-        root = parent
-    lineage = [root.get("id")]
-    seen = set(lineage)
-    current = root
+        seen.add(parent.get("id"))
+        chain.append(parent.get("id"))
+        current = parent
+    chain.reverse()
+    lineage = chain
+    current = me
     for _ in range(128):
         if current.get("end_reason") != "compression":
             break
@@ -1044,15 +1122,17 @@ def _compression_lineage(con, sid: str) -> list[str]:
         next_child = None
         for raw in rows:
             child = dict(zip(wanted, raw))
+            if child.get("id") in seen:
+                continue
             if is_compression_child(child):
                 next_child = child
                 break
-        if not next_child or next_child.get("id") in seen:
+        if not next_child:
             break
         lineage.append(next_child.get("id"))
         seen.add(next_child.get("id"))
         current = next_child
-    return lineage if sid in lineage else [sid]
+    return lineage
 
 
 def _lineage_started_at(con, ids: list[str]):
