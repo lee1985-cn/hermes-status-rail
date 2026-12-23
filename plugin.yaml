@@ -1,12 +1,13 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.9.2
+version: 0.9.3
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
   todo_list, a short action history, and a Context card (context-window
-  pressure, cumulative session tokens, compaction count, and session turns /
+  pressure, cumulative session tokens, a compaction count counted by the plugin
+  from the agent logs across the session lineage, and session turns /
   tool steps / elapsed time). Agent half turns lifecycle hooks into
   one JSON snapshot; the desktop half renders it as a native pane and can also
   be served to the browser Webapp. Generic by default: no personal media, no

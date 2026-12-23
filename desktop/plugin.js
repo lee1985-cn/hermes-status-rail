@@ -61,7 +61,11 @@ const MESSAGES = {
     'ctx.title': 'Context',
     'ctx.empty': 'No data yet',
     'ctx.total': n => `Total ${n} tokens`,
-    'ctx.compressions': n => `${n} compaction${n === 1 ? '' : 's'}`,
+    'ctx.compressions': n => `${n} compaction${n === 1 ? '' : 's'} in this chat`,
+    'ctx.compressionsApprox': n => `~${n} compaction${n === 1 ? '' : 's'} (may undercount)`,
+    'ctx.compressionsTip': 'Context compactions across this conversation',
+    'ctx.compressionsApproxTip':
+      'Counted from stored summaries because the logs had no match — in-place compactions overwrite, so this can undercount',
     'ctx.tipIn': 'in',
     'ctx.tipOut': 'out',
     'ctx.tipCache': 'cache hit',
@@ -153,7 +157,11 @@ const MESSAGES = {
     'ctx.title': '上下文',
     'ctx.empty': '暂无数据',
     'ctx.total': n => `累计 ${n} tokens`,
-    'ctx.compressions': n => `压缩 ${n} 次`,
+    'ctx.compressions': n => `本对话压缩 ${n} 次`,
+    'ctx.compressionsApprox': n => `约 ${n} 次压缩（可能少算）`,
+    'ctx.compressionsTip': '这段对话累计被压缩的次数',
+    'ctx.compressionsApproxTip':
+      '日志里没查到，只能按会话库里的摘要行估算；原地压缩会覆盖旧摘要，可能少算',
     'ctx.tipIn': '输入',
     'ctx.tipOut': '输出',
     'ctx.tipCache': '缓存命中',
@@ -369,10 +377,12 @@ const mark = t => (t.done ? '✓' : t.s === 'cancelled' ? '✕' : t.s === 'in_pr
 //   context_percent             → the backend's rounded share (0-100)
 //   total                       → the session's cumulative tokens
 //                                 (input + cache read/write + output)
-//   compressions                → compactions of this conversation so far
-//                                 (same counter the built-in context panel
-//                                 prints as "压缩次数：N"; omitted on older
-//                                 shells, then the readout is hidden)
+//   compressions                → compactions of this conversation so far;
+//                                 the plugin counts them itself in
+//                                 /session-stats (agent.log across the
+//                                 compression lineage), the host's
+//                                 usage.compressions is only a fallback and
+//                                 the larger of the two wins
 // A fresh draft or a resumed session with no turn in this gateway process
 // carries no numbers; the card then shows a dash rather than a fake 0.
 
@@ -400,19 +410,12 @@ function contextStats(usage) {
         ? (used / max) * 100
         : 0
   const total = Number(usage.total)
-  // Compactions of this conversation (host usage.compressions). Absent on
-  // older shells → null so the readout hides instead of painting a fake 0.
-  // Whitelist: only a finite number or a non-blank numeric string counts, so
-  // null / '' / ' ' / booleans / [] never coerce to 0 or 1.
-  const rawCompressions = usage.compressions
-  const compressionsNum =
-    typeof rawCompressions === 'number'
-      ? rawCompressions
-      : typeof rawCompressions === 'string' && rawCompressions.trim() !== ''
-        ? Number(rawCompressions)
-        : NaN
-  const compressions =
-    Number.isFinite(compressionsNum) && compressionsNum >= 0 ? Math.round(compressionsNum) : null
+  // Compactions of this conversation. Whitelist: only a finite number or a
+  // non-blank numeric string counts, so null / '' / ' ' / booleans / [] never
+  // coerce to 0 or 1. The host's usage.compressions is only a fallback now —
+  // the Context card prefers the plugin's own /session-stats count (max of
+  // the two).
+  const compressions = parseCompressionCount(usage.compressions)
   return {
     hasCtx,
     used: hasCtx ? used : 0,
@@ -422,6 +425,17 @@ function contextStats(usage) {
     total: Number.isFinite(total) && total > 0 ? total : 0,
     compressions
   }
+}
+
+/** Non-negative integer compaction count, or null when the payload has none. */
+function parseCompressionCount(raw) {
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw)
+        : NaN
+  return Number.isFinite(num) && num >= 0 ? Math.round(num) : null
 }
 
 /** 45s / 4m / 1h 5m — compact elapsed time for the session row. */
@@ -444,14 +458,14 @@ function sessionElapsed(stats) {
   return compactDuration(Math.max(0, end - started) * 1000)
 }
 
-function ContextCard({ usage, lang, stats }) {
+function ContextCard({ usage, lang, stats, showStats = true }) {
   const s = contextStats(usage)
   const hasAny = Boolean(s && (s.hasCtx || s.total > 0))
   // Session counters (turns / tool steps / elapsed) come from the plugin's own
   // /session-stats route, read from the profile's session store. Missing route
   // (older backend) or an unknown session just hides this row.
   const st = stats && stats.available !== false ? stats : null
-  const statsText = st
+  const statsText = showStats && st
     ? [
         tr(lang, 'stats.turns', Math.max(0, Math.round(Number(st.turns) || 0))),
         tr(lang, 'stats.steps', Math.max(0, Math.round(Number(st.steps) || 0))),
@@ -460,6 +474,24 @@ function ContextCard({ usage, lang, stats }) {
         .filter(Boolean)
         .join(' · ')
     : ''
+  // Compactions of this conversation: the plugin counts them itself in
+  // /session-stats (agent.log across the compression lineage); the host's
+  // usage.compressions is only a fallback — take the larger of the two.
+  const statsCompressions = st ? parseCompressionCount(st.compressions) : null
+  const hostCompressions = s ? s.compressions : null
+  const compressions =
+    statsCompressions === null && hostCompressions === null
+      ? null
+      : Math.max(statsCompressions ?? 0, hostCompressions ?? 0)
+  // When only the state.db summary-row fallback has a number it can undercount
+  // (in-place compaction overwrites the row), so say so instead of claiming an
+  // exact count.
+  const compressionsApprox =
+    compressions !== null &&
+    Boolean(st) &&
+    st.compressions_source === 'summary' &&
+    statsCompressions !== null &&
+    statsCompressions >= (hostCompressions ?? 0)
   const color =
     s && s.hasCtx
       ? s.pct >= 90
@@ -547,11 +579,18 @@ function ContextCard({ usage, lang, stats }) {
             children: [
               jsx('span', { children: tr(lang, 'ctx.total', s.total ? compactNumber(s.total) : '—') }),
               // Compaction count shares the total row so the card gains no
-              // extra line; hidden when the shell's usage payload lacks it.
-              s.compressions !== null
+              // extra line; hidden when neither the plugin's /session-stats
+              // route nor the shell's usage payload carries it.
+              compressions !== null
                 ? jsx('span', {
                     style: { marginLeft: 'auto', whiteSpace: 'nowrap' },
-                    children: tr(lang, 'ctx.compressions', s.compressions)
+                    title: tr(
+                      lang,
+                      compressionsApprox ? 'ctx.compressionsApproxTip' : 'ctx.compressionsTip'
+                    ),
+                    children: compressionsApprox
+                      ? tr(lang, 'ctx.compressionsApprox', compressions)
+                      : tr(lang, 'ctx.compressions', compressions)
                   })
                 : null
             ]
@@ -1365,7 +1404,10 @@ function EmmaRail() {
     // Clear the previous session's numbers first: switching sessions must not
     // show the old counts while the new request is in flight.
     setStats(null)
-    if (!storedSid || !showStats || !showContext) {
+    // The route also supplies the plugin-counted compaction figure, so keep
+    // polling while the Context card is shown even if the session row itself
+    // is switched off (showStats only hides that row).
+    if (!storedSid || !showContext) {
       return
     }
     let alive = true
@@ -1384,7 +1426,7 @@ function EmmaRail() {
       alive = false
       clearInterval(timer)
     }
-  }, [storedSid, showStats, showContext])
+  }, [storedSid, showContext])
 
   // Re-render every second so the TTL rules follow the clock.
   useEffect(() => {
@@ -1703,7 +1745,7 @@ function EmmaRail() {
 
       // Context / token meter — below the task / ledger cards, gated by the
       // show switch and by the shell actually exposing focusedUsage.
-      showContext ? jsx(ContextCard, { usage, lang, stats: showStats && stats && stats.session_id === storedSid ? stats : null }) : null,
+      showContext ? jsx(ContextCard, { usage, lang, showStats, stats: stats && stats.session_id === storedSid ? stats : null }) : null,
 
       // Recent actions — bottom of the rail, in the same card chrome as the
       // task / ledger / context cards (a borderless block between bordered

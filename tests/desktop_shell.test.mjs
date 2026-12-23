@@ -164,6 +164,15 @@ function contextCard(paneCalls) {
   return card ? treeText(card.type(card.props)) : null
 }
 
+/** Find the Context card element and render it with optional prop overrides. */
+function renderContextCard(paneCalls, overrides = {}) {
+  const rail = paneCalls.at(-1).render()
+  const card = findElement(rail.type(rail.props), node => typeof node.type === 'function' && node.type.name === 'ContextCard')
+  if (!card) return { text: null, tree: null }
+  const tree = card.type({ ...card.props, ...overrides })
+  return { text: treeText(tree), tree }
+}
+
 test('portal shell: collapsible + docked into the Overview zone', async () => {
   const { paneCalls } = await loadPlugin({ shell: 'portal' })
   assert.ok(paneCalls.length >= 1)
@@ -351,6 +360,96 @@ test('Context card shows the host compaction count and hides it when the field i
   assert.match(contextCard(paneCalls), /1 compaction\b/)
   usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 2 })
   assert.match(contextCard(paneCalls), /2 compactions\b/)
+})
+
+test('Context card counts compactions from /session-stats, host usage is only a fallback', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN' }, configurable: true })
+  const { dir, paneCalls } = await loadPlugin({ shell: 'portal' })
+  const sdk = await import(pathToFileURL(join(dir, 'sdk-stub.mjs')).href)
+  const usage = sdk.atom({ context_used: 900, context_max: 1000, total: 150000 })
+  sdk.host.state.focusedUsage = usage
+  const stats = extra => ({
+    available: true,
+    session_id: 'local-x',
+    turns: 2,
+    steps: 7,
+    started_at: 1000,
+    ended_at: null,
+    compressions: 3,
+    compressions_source: 'log',
+    ...extra
+  })
+
+  // Plugin count is authoritative even when the shell's usage has no counter.
+  let card = renderContextCard(paneCalls, { stats: stats({}) })
+  assert.match(card.text, /本对话压缩 3 次/)
+  assert.doesNotMatch(card.text, /压缩 0 次/)
+
+  // Max of the two: host 3 beats stats 1, stats 3 beats host 1.
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 1 }) })
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 3 })
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 1 }) })
+  assert.match(card.text, /本对话压缩 3 次/)
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 3 }) })
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 1 })
+  assert.match(card.text, /本对话压缩 3 次/)
+
+  // 0 from the route is a real reading, not "no data".
+  usage.set({ context_used: 900, context_max: 1000, total: 150000 })
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 0 }) })
+  assert.match(card.text, /本对话压缩 0 次/)
+
+  // Numeric string from the route is still a reading.
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: '4' }) })
+  assert.match(card.text, /本对话压缩 4 次/)
+
+  // Summary-row fallback can undercount → labelled approximate, with a tooltip.
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 2, compressions_source: 'summary' })
+  })
+  assert.match(card.text, /约 2 次压缩（可能少算）/)
+  const approxSpan = findElement(card.tree, n => n.type === 'span' && treeText(n.props && n.props.children).includes('约 2 次压缩'))
+  assert.ok(approxSpan, 'approx compaction span renders')
+  assert.match(String(approxSpan.props.title), /估算|少算/)
+
+  // A larger host reading wins over the approximate fallback → exact copy.
+  usage.set({ context_used: 900, context_max: 1000, total: 150000, compressions: 5 })
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 2, compressions_source: 'summary' })
+  })
+  assert.match(card.text, /本对话压缩 5 次/)
+  assert.doesNotMatch(card.text, /可能少算/)
+
+  // Old backend without compressions in /session-stats → host counter fallback.
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: undefined, compressions_source: undefined })
+  })
+  assert.match(card.text, /本对话压缩 5 次/)
+
+  // No route data at all → host counter fallback.
+  card = renderContextCard(paneCalls, { stats: null })
+  assert.match(card.text, /本对话压缩 5 次/)
+
+  // Neither source carries a number → hidden (no fake 0).
+  usage.set({ context_used: 900, context_max: 1000, total: 150000 })
+  card = renderContextCard(paneCalls, { stats: null })
+  assert.doesNotMatch(card.text, /压缩/)
+
+  // show_session_stats off hides the session row but keeps the compaction count.
+  card = renderContextCard(paneCalls, { stats: stats({}), showStats: false })
+  assert.match(card.text, /本对话压缩 3 次/)
+  assert.doesNotMatch(card.text, /2 轮|7 步/)
+
+  // English copy: singular / plural / approximate.
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 1 }) })
+  assert.match(card.text, /1 compaction in this chat/)
+  card = renderContextCard(paneCalls, { stats: stats({ compressions: 3 }) })
+  assert.match(card.text, /3 compactions in this chat/)
+  card = renderContextCard(paneCalls, {
+    stats: stats({ compressions: 2, compressions_source: 'summary' })
+  })
+  assert.match(card.text, /~2 compactions \(may undercount\)/)
 })
 
 test('Context card total row wraps on narrow rails', async () => {

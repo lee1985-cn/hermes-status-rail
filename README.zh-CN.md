@@ -189,9 +189,13 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 - **当前上下文** —— `context_used / context_max`（当前提示词压力 / 模型窗口）；后端标为估算时前面带 `~`。
 - **占用进度条** —— 四舍五入的百分比；75% 以下蓝色，75% 起橙色，90% 起红色。
 - **本会话累计** —— 这个会话累计 tokens（输入 + 缓存读写 + 输出）。
-- **压缩次数** —— 本会话已发生的上下文压缩次数（如 `压缩 3 次`），同样来自 `usage.compressions`，
-  和桌面顶栏自带的 context-usage 面板显示的是同一个数；和「本会话累计」同一行、靠右显示。
-  旧壳的 usage 没有这个字段、或会话被空闲驱逐后，这一项自动隐藏，不画假 0。
+- **压缩次数** —— 本对话已发生的上下文压缩次数（如 `本对话压缩 3 次`），由插件自己数：`/session-stats`
+  扫 `logs/agent.log` 及其轮转文件（`.1`、`.2` … 含 `.gz`）里的
+  `agent.conversation_compression: context compression done: session=<id>` 行，按会话血缘
+  （压缩换 session 时串起来的 `parent_session_id` 链；`/new` 重置算新对话）汇总。日志里查不到时兜底数
+  `state.db` 里 `messages._compressed_summary='1'` 的行——原地压缩会覆盖同一行，所以会少算，这时文案显示
+  `约 N 次压缩（可能少算）`。宿主 `usage.compressions` 只当备用，两者取大值。和「本会话累计」同一行、
+  靠右显示；两边都没有数字时自动隐藏，不画假 0。
 - **会话一行** —— `轮数 · 步数 · 时长`（如 `3 轮 · 137 步 · 25m`），由插件自己的
   `/session-stats` 接口从 profile 的会话库（`state.db`）读出：轮 = 用户消息数、步 = 工具调用数、
   时长在会话进行中实时走表，会话结束后停在 `ended_at`。新草稿还没有会话记录、或旧后端没有这个
@@ -205,7 +209,8 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 （info 级别，同一形态/会话 5 分钟只记一行，会话 id 截断到 12 字符）：桌面端 `POST /diag` 的能力
 上报（插件版本、宿主原子是否可用、六个显示开关、聚焦会话 id 前缀）记 `client diag`；Context 卡调 `/session-stats`
 命中/未命中记 `session-stats ok` / `session-stats miss` —— 都不会离开本机。`GET /session-stats`
-只读打开 profile 的 `state.db`，跑两条 SELECT（会话行 + 用户消息数）。台账集成启用时，它会在进程内
+只读打开 profile 的 `state.db`（会话行、用户消息数、压缩血缘 id、摘要行）并只读扫描
+`logs/agent.log*`（明文或 gzip）里的上下文压缩行。台账集成启用时，它会在进程内
 加载并运行 profile 自己的 `scripts/todo_ledger.py`（见「待办台账」）——那个脚本干什么（比如
 联网刷新聊天卡片、在台账旁边写 `.todo-*.json` 状态文件），都以插件宿主进程的权限执行。
 

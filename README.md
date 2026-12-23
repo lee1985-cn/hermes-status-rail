@@ -189,8 +189,9 @@ per shape/session per 5 minutes, session ids truncated to 12 chars): `client dia
 half's `POST /diag` capability report (plugin version, available host atoms, the six show switches,
 focused stored-id prefix),
 and `session-stats ok` / `session-stats miss` when the Context card's `/session-stats` route answers
-— nothing leaves the machine. `GET /session-stats` opens the profile's `state.db` read-only and runs
-two SELECTs (the session row and its user-message count). When the ledger integration is active it loads and runs the profile's own
+— nothing leaves the machine. `GET /session-stats` opens the profile's `state.db` read-only (the session row,
+its user-message count, the compression lineage ids and summary rows) and scans `logs/agent.log*` read-only
+(plain or gzipped) for context-compression lines. When the ledger integration is active it loads and runs the profile's own
 `scripts/todo_ledger.py` in-process (see Pending tasks), so whatever that script does — refreshing a
 chat card over the network, writing its `.todo-*.json` state files next to the ledger — runs with the
 plugin host's permissions.
@@ -229,10 +230,15 @@ no RPC and no polling:
   `~` prefix when the backend marks the figure as estimated.
 - **Share bar** — the rounded percentage; blue below 75%, amber from 75%, red from 90%.
 - **Session total** — cumulative tokens for this session (input + cache read/write + output).
-- **Compactions** — how many times this conversation has been compacted so far (e.g. `3 compactions`),
-  read from the same `usage.compressions` counter the built-in context panel prints (`压缩次数：N`);
-  it sits on the session-total row, right-aligned. Hidden when an older shell's usage payload has no
-  such field or the session agent has been idle-evicted — no fake 0.
+- **Compactions** — how many times this conversation has been compacted so far (e.g. `3 compactions in this chat`),
+  counted by the plugin itself: `/session-stats` scans `logs/agent.log` plus its rotations (`.1`, `.2`, … and
+  `.gz`) for `agent.conversation_compression: context compression done: session=<id>` lines and sums them over
+  the conversation's session lineage (the `parent_session_id` chain across compressions — a `/new` reset starts
+  a new conversation). If the logs have no match it falls back to `messages._compressed_summary='1'` rows in
+  `state.db`, which can undercount because an in-place compaction overwrites the same row; that reading is
+  labelled `~N compactions (may undercount)`. The host's `usage.compressions` is only a fallback — the larger
+  of the two wins. It sits on the session-total row, right-aligned, and is hidden when neither source carries a
+  number (no fake 0).
 - **Session row** — `turns · steps · elapsed` (e.g. `3 turns · 137 steps · 25m`), read from the
   profile's session store (`state.db`) through the plugin's `/session-stats` route: turns are user
   messages, steps are tool calls, elapsed counts up live while the session runs and stops at
