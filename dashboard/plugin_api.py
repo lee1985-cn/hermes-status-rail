@@ -746,6 +746,20 @@ _COMPRESSION_CACHE_LOCK = threading.Lock()
 _COMPRESSION_LAST_SEEN: dict = {}
 
 
+def _parse_log_ts(text: str) -> float | None:
+    """Epoch seconds for a Hermes log timestamp.
+
+    The log formatter writes naive local wall-clock time (no offset), so the
+    local zone is attached explicitly instead of relying on a bare
+    `.timestamp()` reading of a naive datetime. Anything unparseable returns
+    None and the caller skips that timestamp.
+    """
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").astimezone().timestamp()
+    except Exception:
+        return None
+
+
 def _parse_compression_log(path: Path) -> tuple[list, float | None, float | None]:
     """(events, first line's timestamp, last line's timestamp).
 
@@ -769,10 +783,7 @@ def _parse_compression_log(path: Path) -> tuple[list, float | None, float | None
         for line in handle:
             ts_match = _LOG_TS.match(line)
             if ts_match:
-                try:
-                    ts = datetime.strptime(ts_match.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
-                except Exception:
-                    ts = None
+                ts = _parse_log_ts(ts_match.group(1))
                 if ts is not None:
                     if first_ts is None:
                         first_ts = ts
@@ -786,10 +797,14 @@ def _parse_compression_log(path: Path) -> tuple[list, float | None, float | None
                 continue
             if _SPLIT_FAILED_MARK in line:
                 # This warning carries no session id in its text; the log
-                # prefix does ([<session_id>]). Without one it stays a
-                # wildcard for the next done line.
+                # prefix does ([<session_id>]). Without a prefix the warning
+                # cannot be scoped, so it is dropped: a wildcard pending entry
+                # would swallow the next "done" of any session within
+                # `_PENDING_WARN_TTL` and silently undercount a real
+                # compaction elsewhere.
                 sm = _LOG_SESSION_PREFIX.match(line)
-                events.append(("split", sm.group(1) if sm else None, ts))
+                if sm:
+                    events.append(("split", sm.group(1), ts))
                 continue
             if _COMPRESSION_MARK not in line:
                 continue
@@ -803,20 +818,18 @@ def _parse_compression_log(path: Path) -> tuple[list, float | None, float | None
 def _resolve_compression_events(parsed: dict, order: list) -> dict:
     """Resolve done/warning events from files in chronological order.
 
-    Pending warnings are scoped to a session id (wildcard only when the log
-    line had no prefix) and expire after `_PENDING_WARN_TTL`, so an unrelated
-    session's compaction or a much later real one is never swallowed.
+    Pending warnings are scoped to the session id from the log prefix and
+    expire after `_PENDING_WARN_TTL`, so an unrelated session's compaction or
+    a much later real one is never swallowed. A warning without a timestamp
+    cannot be aged and is ignored rather than kept forever.
     """
     lines: dict = {}
-    pending: list = []  # (kind, sid|None, ts) still waiting for a done
+    pending: list = []  # (kind, sid, ts) still waiting for a same-session done
 
     def prune(ts):
         if ts is None:
             return
-        pending[:] = [
-            item for item in pending
-            if item[2] is None or ts - item[2] <= _PENDING_WARN_TTL
-        ]
+        pending[:] = [item for item in pending if ts - item[2] <= _PENDING_WARN_TTL]
 
     for path in order:
         events = parsed[path][0]
@@ -824,6 +837,8 @@ def _resolve_compression_events(parsed: dict, order: list) -> dict:
             kind = event[0]
             if kind != "done":
                 ts = event[2]
+                if ts is None:
+                    continue
                 prune(ts)
                 # Do not collapse identical (kind, sid, ts): two independent
                 # failures can land in the same second, and each one needs its
@@ -834,9 +849,9 @@ def _resolve_compression_events(parsed: dict, order: list) -> dict:
             prune(ts)
             matched = None
             for i, (_kind, psid, pts) in enumerate(pending):
-                if psid is not None and psid != sid:
+                if psid != sid:
                     continue
-                if pts is not None and ts is not None and ts - pts > _PENDING_WARN_TTL:
+                if ts is not None and ts - pts > _PENDING_WARN_TTL:
                     continue
                 matched = i
                 break
@@ -927,22 +942,27 @@ def _compression_log_counts() -> tuple[dict, bool, float | None]:
     if current:
         # Prefer the plain file when both agent.log.N and agent.log.N.gz exist.
         head = sorted(current, key=lambda p: p.name.endswith(".gz"))[0]
-        chain_first, chain_last = parsed[head][1], parsed[head][2]
-        oldest_ts = chain_first
-        if chain_first is not None:
+        head_first, head_last = parsed[head][1], parsed[head][2]
+        oldest_ts = head_first
+        # Each older rotation must connect to the file merged just before it:
+        # its last timestamp within `_LOG_CHAIN_MAX_GAP` of that file's first
+        # timestamp. `boundary` carries that start forward; no separate
+        # "chain end" is tracked because the gap that matters is always the
+        # seam between two adjacent rotations.
+        boundary = head_first
+        if head_first is not None and head_last is not None:
             for rank in range(1, len(by_rank) + 100):
                 files = by_rank.get(rank)
                 if not files:
                     break
                 older = sorted(files, key=lambda p: p.name.endswith(".gz"))[0]
                 o_first, o_last = parsed[older][1], parsed[older][2]
-                if o_first is None or o_last is None or chain_last is None:
+                if o_first is None or o_last is None:
                     break
-                if o_last < chain_first - _LOG_CHAIN_MAX_GAP:
+                if o_last < boundary - _LOG_CHAIN_MAX_GAP:
                     break
-                chain_first = min(chain_first, o_first)
-                chain_last = o_last
-                oldest_ts = chain_first
+                oldest_ts = min(oldest_ts, o_first)
+                boundary = o_first
     return counts, any_log, oldest_ts
 
 
@@ -1060,7 +1080,10 @@ def _compression_lineage(con, sid: str) -> list[str]:
         return [sid]
     wanted = [c for c in ("id", "parent_session_id", "end_reason", "started_at", "model_config", "source") if c in cols]
     select = ", ".join(wanted)
-    order = "started_at ASC, id ASC" if "started_at" in cols else "id ASC"
+    # Downward picks the newest continuation: a parent can end up with two
+    # compression children (rollback then a fresh compaction, or resuming an
+    # older segment) and the live one is the latest, not the earliest.
+    down_order = "started_at DESC, id DESC" if "started_at" in cols else "id DESC"
 
     def load(row_id):
         try:
@@ -1126,7 +1149,7 @@ def _compression_lineage(con, sid: str) -> list[str]:
             break
         try:
             rows = con.execute(
-                f"SELECT {select} FROM sessions WHERE parent_session_id = ? ORDER BY {order}",
+                f"SELECT {select} FROM sessions WHERE parent_session_id = ? ORDER BY {down_order}",
                 (current.get("id"),),
             ).fetchall()
         except Exception:
@@ -1234,9 +1257,12 @@ def _session_stats(session_id: str) -> dict:
         has_summary_col = _messages_has_summary_column(con)
         never_compressed = log_total == 0 and summary_total == 0 and len(lineage) == 1
         if compressions_source == "log" and never_compressed and has_summary_col:
-            # Every committed compaction writes a _compressed_summary row (and
-            # a rotation grows the lineage), so this conversation provably
-            # never compressed — an old conversation must not be flagged "~0".
+            # Every committed compaction leaves a _compressed_summary row (or
+            # grows the lineage), so a single-segment conversation with no
+            # summary rows is treated as never compressed instead of "~0". An
+            # extremely old conversation whose summary rows were purged looks
+            # the same; that rare mis-label is accepted because flagging every
+            # old chat approximate is worse.
             compressions_partial = False
         else:
             compressions_partial = bool(

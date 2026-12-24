@@ -824,6 +824,110 @@ class SessionStatsTests(unittest.TestCase):
         self.assertEqual(body["compressions"], 0)
         self.assertEqual(body["lineage_size"], 1)
 
+    def test_split_warning_without_prefix_does_not_swallow_other_sessions(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at) VALUES (?, ?)",
+            [("s-a", 100.0), ("s-b", 100.0)],
+        )
+        con.commit()
+        con.close()
+        # No [<session_id>] prefix on the warning: it cannot be attributed to a
+        # session, so it must not swallow s-b's next "done" line.
+        unattributed = (
+            "2026-12-23 10:00:00,000 WARNING agent.conversation_compression: "
+            "Session DB compression split failed — new session will NOT be indexed: boom\n"
+        )
+        self._write_logs(
+            {
+                "agent.log": unattributed
+                + self._line("s-b", (100, 50), ts="2026-12-23 10:00:01")
+                + self._line("s-a", (110, 55), ts="2026-12-23 10:00:02")
+            }
+        )
+        self.assertEqual(self._get("s-b").json()["compressions"], 1)
+        self.assertEqual(self._get("s-a").json()["compressions"], 1)
+
+    def test_split_warning_duplicated_in_plain_and_gz_rotation_counts_once(self) -> None:
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO sessions (id, started_at) VALUES ('s-a', 100.0)")
+        con.commit()
+        con.close()
+        split = (
+            "2026-12-23 10:00:00,000 WARNING [s-a] agent.conversation_compression: "
+            "Session DB compression split failed — new session will NOT be indexed: boom\n"
+        )
+        # agent.log.1 and agent.log.1.gz are two copies of the same rotation:
+        # the warning must yield one pending entry, so only the first "done"
+        # is suppressed and the later real compaction still counts.
+        self._write_logs(
+            {
+                "agent.log.1": split,
+                "agent.log.1.gz": split,
+                "agent.log": self._line("s-a", (100, 50), ts="2026-12-23 10:00:01")
+                + self._line("s-a", (110, 55), ts="2026-12-23 10:00:05"),
+            }
+        )
+        self.assertEqual(self._get("s-a").json()["compressions"], 1)
+
+    def test_focused_parent_walks_the_latest_compression_child(self) -> None:
+        started = datetime(2026, 12, 23, 9, 0, 0).timestamp()
+        con = sqlite3.connect(self.db)
+        con.executemany(
+            "INSERT INTO sessions (id, started_at, parent_session_id, end_reason)"
+            " VALUES (?, ?, ?, ?)",
+            [
+                ("s-root", started, None, "compression"),
+                ("s-early", started + 600, "s-root", "compression"),
+                ("s-early2", started + 660, "s-early", None),
+                ("s-late", started + 3600, "s-root", "compression"),
+                ("s-late2", started + 3660, "s-late", None),
+            ],
+        )
+        con.commit()
+        con.close()
+        self._write_logs(
+            {
+                "agent.log": self._line("s-root", (150, 70))
+                + self._line("s-early", (160, 75))
+                + self._line("s-late", (180, 85))
+                + self._line("s-late2", (190, 90)),
+            }
+        )
+        # Focusing the parent itself must follow the newest continuation, not
+        # the abandoned earliest compression child.
+        root = self._get("s-root").json()
+        self.assertEqual(root["lineage_size"], 3)
+        self.assertEqual(root["compressions"], 3)
+
+    def test_log_chain_gap_uses_adjacent_rotation_boundary(self) -> None:
+        self._write_logs(
+            {
+                # Newest rotation starts 18:00.
+                "agent.log": self._line("s-now", (211, 96), ts="2026-12-23 18:00:00"),
+                # Middle rotation starts 09:00 and ends 17:50 (connected to
+                # agent.log), but its first timestamp is what the next file
+                # must connect to.
+                "agent.log.1": self._line("s-mid", (200, 90), ts="2026-12-23 09:00:00")
+                + self._line("s-mid", (201, 91), ts="2026-12-23 17:50:00"),
+                # Older rotation ends 09:05 — only 5 min before .1 starts, so
+                # it belongs to the contiguous window.
+                "agent.log.2": self._line("s-old", (190, 80), ts="2026-12-23 08:00:00")
+                + self._line("s-old", (191, 81), ts="2026-12-23 09:05:00"),
+                # Far older leftover: its end is 12 h before .2 starts.
+                "agent.log.3": self._line("s-ancient", (100, 40), ts="2026-12-22 12:00:00"),
+            }
+        )
+        _, _, oldest = plugin_api._compression_log_counts()
+        self.assertEqual(
+            datetime.fromtimestamp(oldest), datetime(2026, 12, 23, 8, 0, 0)
+        )
+
+    def test_log_timestamp_helper_matches_local_epoch(self) -> None:
+        expected = datetime(2026, 12, 23, 10, 0, 0).timestamp()
+        self.assertEqual(plugin_api._parse_log_ts("2026-12-23 10:00:00"), expected)
+        self.assertIsNone(plugin_api._parse_log_ts("not a timestamp"))
+
 
 if __name__ == "__main__":
     unittest.main()
