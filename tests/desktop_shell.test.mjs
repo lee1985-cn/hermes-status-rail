@@ -876,6 +876,106 @@ test('lookMediaFor serves done/error own clips and falls back per kind to idle',
   // No active look → null so Avatar falls back to ui.media (legacy path).
   assert.equal(mod.lookMediaFor({ active: null, sets: [] }, 'done'), null)
   assert.equal(mod.lookMediaFor(null, 'error'), null)
+
+  // An unknown state (a newer host state) keeps the active look by playing
+  // its idle clip instead of dropping to the code-drawn avatar.
+  assert.deepEqual(mod.lookMediaFor(looks, 'compacting'), {
+    video: `${base}/idle?kind=video`,
+    poster: `${base}/idle?kind=poster`
+  })
+})
+
+test('builtin avatar animates per state with inline SVG and honours reduced motion', async () => {
+  const { paneCalls } = await loadPlugin({ shell: 'portal' })
+  const rail = paneCalls.at(-1).render()
+  const tree = rail.type(rail.props)
+  const avatarEl = findElement(tree, node => typeof node.type === 'function' && node.type.name === 'Avatar')
+  assert.ok(avatarEl, 'rail renders an Avatar')
+  const builtinEl = findElement(
+    avatarEl.type(avatarEl.props),
+    node => typeof node.type === 'function' && node.type.name === 'BuiltinAvatar'
+  )
+  assert.ok(builtinEl, 'builtin avatar is the default')
+  const render = state => builtinEl.type({ ...builtinEl.props, state, color: '#4a9eff', name: '艾玛' })
+
+  const seen = new Set()
+  for (const st of ['idle', 'thinking', 'working', 'creating', 'milestone', 'done', 'error']) {
+    const node = render(st)
+    assert.equal(node.props.className, 'rail-avatar', st)
+    assert.equal(node.props.style.pointerEvents, 'none', st)
+    assert.equal(node.props.style.aspectRatio, '1 / 1', st)
+    assert.equal(node.props.style.maxWidth, 260, st)
+    const svg = findElement(node, n => n.type === 'svg')
+    assert.ok(svg && Array.isArray(svg.props.children) && svg.props.children.length >= 1, `${st} draws inline svg`)
+    const animations = findAll(
+      node,
+      n => n.props && n.props.style && typeof n.props.style.animation === 'string' && n.props.style.animation !== 'none'
+    ).map(n => n.props.style.animation)
+    assert.ok(animations.length >= 1, `${st} has motion`)
+    const key = animations.join('|')
+    assert.ok(!seen.has(key), `${st} must have its own motion`)
+    seen.add(key)
+  }
+
+  const styleText = findAll(tree, n => n.type === 'style').map(n => n.props.children).join('')
+  for (const name of ['railBreathe', 'railDots', 'railFlow', 'railTwinkle', 'railSettle', 'railShake']) {
+    assert.ok(styleText.includes(`@keyframes ${name}`), `keyframes ${name} missing`)
+  }
+  assert.ok(styleText.includes('@media (prefers-reduced-motion: reduce)'))
+  assert.ok(styleText.includes('.rail-avatar *{animation:none !important}'))
+})
+
+test('returning to the committed shell chrome ends the warn-once streak', async () => {
+  Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true })
+  const originalWarn = console.warn
+  let warns = 0
+  console.warn = () => { warns += 1 }
+  try {
+    const { intervals, state, failNextPane } = await loadPlugin({ shell: 'portal' })
+    state.rest = path => Promise.resolve(path === '/state' ? { ui: { name: '艾玛' } } : { available: false })
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(warns, 0)
+    // Switching to classic fails and commits nothing: the pane is still on the
+    // portal chrome that registered cleanly.
+    globalThis.document.documentElement.dataset.shell = 'classic'
+    failNextPane.count = 1
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(warns, 1)
+    // Switching back hits the unchanged-chrome early return — the streak ends.
+    globalThis.document.documentElement.dataset.shell = 'portal'
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // A later rename that fails must warn again.
+    state.rest = path => Promise.resolve(path === '/state' ? { ui: { name: '新名' } } : { available: false })
+    failNextPane.count = 1
+    intervals[0]()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(warns, 2)
+  } finally {
+    console.warn = originalWarn
+  }
+})
+
+test('looks drawer links to the sample look pack', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal' })
+  globalThis.__railTestState = [{ active: null, sets: [], rotate: { mode: 'manual', every_min: 360 } }]
+  let tree
+  try {
+    tree = mod.SetsPanel({ open: true, onClose: () => {}, lang: 'zh', onChanged: () => {} })
+  } finally {
+    delete globalThis.__railTestState
+  }
+  const link = findElement(
+    tree,
+    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/releases/download/')
+  )
+  assert.ok(link, 'drawer offers the sample pack download')
+  assert.ok(link.props.href.endsWith('/hermes-status-rail-sample-look.zip'))
+  assert.equal(link.props.target, '_blank')
+  assert.ok(String(link.props.rel).includes('noopener'))
+  assert.equal(link.props.children, '下载示例形象包（zip）')
 })
 
 test('preview row includes done and error so optional clips are easy to check', async () => {

@@ -18,6 +18,12 @@ const { host, useValue, haptic, atom } = sdk
 
 const PLUGIN_ID = 'hermes-status-rail'
 
+// Sample look pack (five 512×512 clips + covers, CC0) shipped as a GitHub
+// Release asset. A plain link opened in a new tab: the plugin itself makes no
+// network requests for it.
+const SAMPLE_PACK_URL =
+  'https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip'
+
 // One snapshot shared by the rail and the status-bar chip: polled once.
 const $rail = atom(null)
 
@@ -101,6 +107,7 @@ const MESSAGES = {
     'sets.files': 'States',
     'sets.optional': 'Optional states (empty = reuse idle)',
     'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone). The cover is the clip’s first frame — tap a thumbnail to change one. Done / error are optional and fall back to idle when left empty.',
+    'sets.sample': 'Sample look pack (zip)',
     'sets.needBackend': 'Backend unavailable — update the plugin.',
     'todo.title': 'Pending tasks',
     'todo.pageTitle': 'Pending tasks',
@@ -197,6 +204,7 @@ const MESSAGES = {
     'sets.files': '五个状态',
     'sets.optional': '可选状态（留空就沿用空闲的画面）',
     'sets.hint': '一套 = 五个状态视频。封面自动取视频首帧，点缩略图可以手动换。完成/出错两条可选，不传就沿用空闲。',
+    'sets.sample': '下载示例形象包（zip）',
     'sets.needBackend': '后端没就绪，先更新插件。',
     'todo.title': '待办台账',
     'todo.pageTitle': '待办台账',
@@ -679,10 +687,110 @@ function Dot({ color, pulse }) {
   })
 }
 
-/** Code-drawn avatar: works with zero media files, follows the theme. */
-function BuiltinAvatar({ color, name, busy }) {
+/** Inline SVG art for the code-drawn avatar: one small layer set per state.
+ *  Drawn inline (no asset file, no route) so the default avatar needs zero
+ *  media and still reads as "working" at a glance. */
+function avatarArt(st, color) {
+  const ring = (props, key) =>
+    jsx('circle', { cx: 60, cy: 60, r: 46, fill: 'none', ...props }, key)
+  if (st === 'thinking') {
+    return [0, 1, 2].map(i =>
+      jsx('circle', {
+        cx: 46 + i * 14,
+        cy: 98,
+        r: 3.2,
+        fill: color,
+        style: {
+          animation: 'railDots 1.2s ease-in-out infinite',
+          animationDelay: `${(i * 0.16).toFixed(2)}s`,
+          transformBox: 'fill-box',
+          transformOrigin: 'center'
+        }
+      }, i)
+    )
+  }
+  if (st === 'working') {
+    return [ring({
+      stroke: color,
+      strokeWidth: 3,
+      strokeLinecap: 'round',
+      strokeDasharray: '72 217',
+      style: { animation: 'railSpin 1.6s linear infinite', transformOrigin: '60px 60px' }
+    }, 'ring')]
+  }
+  if (st === 'creating') {
+    return [ring({
+      stroke: color,
+      strokeWidth: 2.5,
+      strokeLinecap: 'round',
+      strokeDasharray: '34 255',
+      style: {
+        animation: 'railFlow 2.4s ease-in-out infinite, railSpin 5s linear infinite',
+        transformOrigin: '60px 60px'
+      }
+    }, 'ring')]
+  }
+  if (st === 'milestone') {
+    const stars = [[30, 32, 7], [90, 40, 5], [44, 90, 4.5]]
+    return stars.map(([cx, cy, s], i) =>
+      jsx('path', {
+        d: `M${cx} ${cy - s}L${cx + s * 0.32} ${cy - s * 0.32}L${cx + s} ${cy}L${cx + s * 0.32} ${cy + s * 0.32}L${cx} ${cy + s}L${cx - s * 0.32} ${cy + s * 0.32}L${cx - s} ${cy}L${cx - s * 0.32} ${cy - s * 0.32}Z`,
+        fill: color,
+        style: {
+          animation: 'railTwinkle 1.8s ease-in-out infinite',
+          animationDelay: `${(i * 0.3).toFixed(2)}s`,
+          transformBox: 'fill-box',
+          transformOrigin: 'center'
+        }
+      }, i)
+    )
+  }
+  if (st === 'done') {
+    return [
+      ring({ stroke: color, strokeWidth: 2, strokeOpacity: 0.35 }, 'ring'),
+      jsx('path', {
+        d: 'M38 62 L54 78 L84 44',
+        fill: 'none',
+        stroke: color,
+        strokeWidth: 3.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        style: {
+          animation: 'railSettle .5s ease-out both',
+          transformBox: 'fill-box',
+          transformOrigin: 'center'
+        }
+      }, 'check')
+    ]
+  }
+  if (st === 'error') {
+    return [ring({ stroke: color, strokeWidth: 2, strokeOpacity: 0.5, strokeDasharray: '10 8' }, 'ring')]
+  }
+  // idle: slow breathing halo
+  return [ring({
+    stroke: color,
+    strokeWidth: 2,
+    strokeOpacity: 0.5,
+    style: {
+      animation: 'railBreathe 4s ease-in-out infinite',
+      transformBox: 'fill-box',
+      transformOrigin: 'center'
+    }
+  }, 'ring')]
+}
+
+/** Code-drawn avatar: works with zero media files, follows the theme.
+ *  `state` picks the motion: breathing halo (idle), pulsing dots (thinking),
+ *  spinning arc (working), flowing arc (creating), twinkling stars
+ *  (milestone), a settled check (done) and a one-shot shake (error). The
+ *  `rail-avatar` class lets the stylesheet drop every animation under
+ *  prefers-reduced-motion. */
+function BuiltinAvatar({ color, name, state }) {
+  const st = PREVIEW_STATES.includes(state) ? state : 'idle'
   const initial = Array.from(String(name || 'H').trim())[0] || 'H'
+  const moving = st === 'thinking' || st === 'working' || st === 'creating'
   return jsxs('div', {
+    className: 'rail-avatar',
     style: {
       position: 'relative',
       width: '100%',
@@ -700,14 +808,12 @@ function BuiltinAvatar({ color, name, busy }) {
       pointerEvents: 'none'
     },
     children: [
-      jsx('div', {
-        style: {
-          position: 'absolute',
-          inset: '-40%',
-          background: `conic-gradient(from 0deg, transparent 0deg, ${color}77 90deg, transparent 180deg)`,
-          opacity: 0.55,
-          animation: busy ? 'railSpin 3.6s linear infinite' : 'none'
-        }
+      jsx('svg', {
+        viewBox: '0 0 120 120',
+        'aria-hidden': true,
+        focusable: 'false',
+        style: { position: 'absolute', inset: 0, width: '100%', height: '100%' },
+        children: avatarArt(st, color)
       }),
       jsx('span', {
         style: {
@@ -717,7 +823,12 @@ function BuiltinAvatar({ color, name, busy }) {
           letterSpacing: 1,
           color,
           textShadow: `0 0 22px ${color}aa`,
-          animation: busy ? 'railPulse 2s ease-in-out infinite' : 'none'
+          animation:
+            st === 'error'
+              ? 'railShake .6s ease-in-out 1'
+              : moving
+                ? 'railPulse 2s ease-in-out infinite'
+                : 'none'
         },
         children: initial
       })
@@ -726,7 +837,7 @@ function BuiltinAvatar({ color, name, busy }) {
 }
 
 /** media avatar with a fallback chain: video → poster → builtin. */
-function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
+function Avatar({ ui, state, color, name, media: mediaOverride }) {
   // An override comes from the live /sets lookup and wins over the (possibly
   // stale) `ui` block written by the agent half — switching a look must not
   // wait for the next agent turn to rewrite state.json.
@@ -748,7 +859,7 @@ function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
   }, [key])
 
   if (!mediaOverride && ui.avatar !== 'media') {
-    return jsx(BuiltinAvatar, { color, name, busy })
+    return jsx(BuiltinAvatar, { color, name, state })
   }
 
   const mediaStyle = {
@@ -804,7 +915,7 @@ function Avatar({ ui, state, color, name, busy, media: mediaOverride }) {
     })
   }
 
-  return jsx(BuiltinAvatar, { color, name, busy })
+  return jsx(BuiltinAvatar, { color, name, state })
 }
 
 /* ── 形象套（Looks）──────────────────────────────────────────────────────
@@ -836,11 +947,14 @@ const lookMediaFor = (looks, st) => {
   const set = activeId && Array.isArray(looks.sets) ? looks.sets.find(s => s.id === activeId) : null
   if (!set) return null
   const states = set.states || {}
-  const own = states[st] || {}
+  // An unknown state falls back to the idle clip, not to the code-drawn
+  // avatar: a newer host state must keep showing the user's look.
+  const known = PREVIEW_STATES.includes(st) ? st : 'idle'
+  const own = states[known] || {}
   const idle = states.idle || {}
-  const optional = STATE_EXTRA.includes(st)
-  const videoKey = own.video ? st : (optional && idle.video ? 'idle' : null)
-  const posterKey = own.poster ? st : (optional && idle.poster ? 'idle' : null)
+  const optional = STATE_EXTRA.includes(known)
+  const videoKey = own.video ? known : (optional && idle.video ? 'idle' : null)
+  const posterKey = own.poster ? known : (optional && idle.poster ? 'idle' : null)
   const base = `/api/plugins/hermes-status-rail/media/${set.id}`
   return {
     video: videoKey ? `${base}/${videoKey}?kind=video` : null,
@@ -1347,6 +1461,18 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
               style: { fontSize: 10.5, color: 'var(--ui-text-tertiary, #888)', lineHeight: 1.5 },
               children: tr(lang, 'sets.hint')
             }),
+            jsx('a', {
+              href: SAMPLE_PACK_URL,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              style: {
+                alignSelf: 'flex-start',
+                fontSize: 11,
+                color: COLORS.idle,
+                textDecoration: 'none'
+              },
+              children: tr(lang, 'sets.sample')
+            }),
             sets.length
               ? jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 }, children: sets.map(setRow) })
               : jsx('div', {
@@ -1532,7 +1658,14 @@ function EmmaRail() {
       jsx('style', {
         children:
           '@keyframes railPulse{0%,100%{opacity:1}50%{opacity:.35}}' +
-          '@keyframes railSpin{to{transform:rotate(360deg)}}'
+          '@keyframes railSpin{to{transform:rotate(360deg)}}' +
+          '@keyframes railBreathe{0%,100%{opacity:.25;transform:scale(.94)}50%{opacity:.7;transform:scale(1.02)}}' +
+          '@keyframes railDots{0%,80%,100%{opacity:.25;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}' +
+          '@keyframes railFlow{0%{stroke-dashoffset:0}50%{stroke-dashoffset:-72}100%{stroke-dashoffset:-144}}' +
+          '@keyframes railTwinkle{0%,100%{opacity:.15;transform:scale(.7)}50%{opacity:1;transform:scale(1.15)}}' +
+          '@keyframes railSettle{0%{opacity:0;transform:scale(.6)}100%{opacity:1;transform:scale(1)}}' +
+          '@keyframes railShake{0%,100%{transform:translateX(0)}20%{transform:translateX(-3px)}40%{transform:translateX(3px)}60%{transform:translateX(-2px)}80%{transform:translateX(2px)}}' +
+          '@media (prefers-reduced-motion: reduce){.rail-avatar *{animation:none !important}}'
       }),
 
       // Name row
@@ -1575,7 +1708,7 @@ function EmmaRail() {
       // Avatar
       jsx('div', {
         style: { position: 'relative', flex: '0 0 auto' },
-        children: jsx(Avatar, { ui, state, color, name, busy, media: mediaFor(state) })
+        children: jsx(Avatar, { ui, state, color, name, media: mediaFor(state) })
       }),
 
       // State row
@@ -2442,7 +2575,8 @@ function EmmaChip() {
 const withTimeout = (promise, ms) =>
   Promise.race([promise, new Promise(resolve => setTimeout(() => resolve(null), ms))])
 
-// Pure helpers exported for the offline test suite (no runtime host reads these).
+// Helpers and components exported for the offline test suite (the runtime host
+// only reads `export default`; named exports are harmless there).
 export { extraSlotCount, lookSetBadge, lookMediaFor, PREVIEW_STATES, SetsPanel, statsForSession }
 
 export default {
@@ -2535,7 +2669,12 @@ export default {
       const name = String(raw || '').trim()
       const next = name || paneTitle
       const portal = inPortalShell()
-      if (!next || (next === paneTitle && portal === lastPortal)) return
+      if (!next || (next === paneTitle && portal === lastPortal)) {
+        // Back on the chrome that last registered cleanly: the failure streak
+        // is over even though no new register ran.
+        if (next) paneWarned = false
+        return
+      }
       // Same-id re-register replaces in place — the supported refresh path.
       try {
         ctx.register({

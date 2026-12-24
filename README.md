@@ -118,6 +118,13 @@ file editing, no absolute paths, nothing to place by hand.
   rotation has nothing to show, and the rail falls back to the last pick
 - `media_dir` / `media_map` keep working as the fallback when no look exists, so existing setups
   are untouched
+- **No media yet?** The built-in avatar is drawn in code and animates per state: a breathing halo
+  when idle, pulsing dots while thinking, a spinning arc while working, a flowing arc while
+  creating, twinkling stars on a milestone, a settling check on done, a shake on error. Under
+  `prefers-reduced-motion` it holds still
+- **Sample look pack** — to try looks without drawing anything: [download the sample look pack](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip)
+  (five 512×512 clips, one per state, 3 s loops, plus posters, CC0). Unzip it and upload the five
+  clips in the **Looks** drawer — the drawer links to the same zip
 
 ### Pending tasks (a profile-local integration point)
 
