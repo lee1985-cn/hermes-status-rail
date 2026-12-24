@@ -1661,7 +1661,7 @@ function EmmaRail() {
           '@keyframes railSpin{to{transform:rotate(360deg)}}' +
           '@keyframes railBreathe{0%,100%{opacity:.25;transform:scale(.94)}50%{opacity:.7;transform:scale(1.02)}}' +
           '@keyframes railDots{0%,80%,100%{opacity:.25;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}' +
-          '@keyframes railFlow{0%{stroke-dashoffset:0}50%{stroke-dashoffset:-72}100%{stroke-dashoffset:-144}}' +
+          '@keyframes railFlow{0%{stroke-dashoffset:0}50%{stroke-dashoffset:-144.5}100%{stroke-dashoffset:-289}}' +
           '@keyframes railTwinkle{0%,100%{opacity:.15;transform:scale(.7)}50%{opacity:1;transform:scale(1.15)}}' +
           '@keyframes railSettle{0%{opacity:0;transform:scale(.6)}100%{opacity:1;transform:scale(1)}}' +
           '@keyframes railShake{0%,100%{transform:translateX(0)}20%{transform:translateX(-3px)}40%{transform:translateX(3px)}60%{transform:translateX(-2px)}80%{transform:translateX(2px)}}' +

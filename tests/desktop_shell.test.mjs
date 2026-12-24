@@ -923,6 +923,8 @@ test('builtin avatar animates per state with inline SVG and honours reduced moti
   }
   assert.ok(styleText.includes('@media (prefers-reduced-motion: reduce)'))
   assert.ok(styleText.includes('.rail-avatar *{animation:none !important}'))
+  // railFlow must travel exactly one dasharray period (34 + 255) so the loop seam is invisible.
+  assert.ok(styleText.includes('@keyframes railFlow{0%{stroke-dashoffset:0}50%{stroke-dashoffset:-144.5}100%{stroke-dashoffset:-289}}'))
 })
 
 test('returning to the committed shell chrome ends the warn-once streak', async () => {
