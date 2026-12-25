@@ -11,9 +11,9 @@ import contextlib
 import hashlib
 import io
 import os
-import shutil
 import tempfile
 import tracemalloc
+import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -45,6 +45,40 @@ def build_pack(entries: dict[str, bytes] | None = None, *, symlink: str | None =
             info.external_attr = 0o120777 << 16  # S_IFLNK
             zf.writestr(info, "/etc/passwd")
     return buf.getvalue()
+
+
+def tamper_entry_size(blob: bytes, name: str, size: int) -> bytes:
+    """Rewrite one entry's uncompressed size in both zip headers.
+
+    An attacker controls these fields: the header can claim 1 byte while the
+    compressed stream inflates to megabytes.
+    """
+    data = bytearray(blob)
+    raw_name = name.encode()
+    for sig, size_at, name_len_at, name_at in (
+        (b"PK\x03\x04", 22, 26, 30),  # local file header
+        (b"PK\x01\x02", 24, 28, 46),  # central directory header
+    ):
+        start = 0
+        while True:
+            idx = data.find(sig, start)
+            if idx < 0:
+                break
+            name_len = int.from_bytes(data[idx + name_len_at : idx + name_len_at + 2], "little")
+            if bytes(data[idx + name_at : idx + name_at + name_len]) == raw_name:
+                data[idx + size_at : idx + size_at + 4] = size.to_bytes(4, "little")
+            start = idx + 4
+    return bytes(data)
+
+
+def flip_first_entry_data(blob: bytes) -> bytes:
+    """Corrupt the compressed stream of the first entry (CRC / inflate error)."""
+    data = bytearray(blob)
+    idx = data.find(b"PK\x03\x04")
+    name_len = int.from_bytes(data[idx + 26 : idx + 28], "little")
+    extra_len = int.from_bytes(data[idx + 28 : idx + 30], "little")
+    data[idx + 30 + name_len + extra_len] ^= 0xFF
+    return bytes(data)
 
 
 class SamplePackTests(unittest.TestCase):
@@ -96,6 +130,9 @@ class SamplePackTests(unittest.TestCase):
             r"^https://github\.com/[^/]+/[^/]+/releases/download/v\d+\.\d+\.\d+/"
             r"hermes-status-rail-sample-look\.zip$",
         )
+        self.assertGreater(plugin_api.SAMPLE_PACK_TIMEOUT, 0)
+        self.assertLessEqual(plugin_api.SAMPLE_PACK_TIMEOUT, 60)
+        self.assertRegex(plugin_api.SAMPLE_PACK_SET_ID, plugin_api.SET_ID_RE)
         js = (Path(plugin_api.__file__).resolve().parent.parent / "desktop" / "plugin.js").read_text(
             encoding="utf-8"
         )
@@ -172,11 +209,114 @@ class SamplePackTests(unittest.TestCase):
         self.assertNotIn("trickled", resp.text)
         self.assertFalse(self.set_dir.exists())
 
+    def test_production_opener_installs_the_https_only_redirect_handler(self) -> None:
+        handlers = plugin_api._SAMPLE_OPENER.handlers
+        self.assertTrue(
+            any(isinstance(h, plugin_api._HttpsOnlyRedirectHandler) for h in handlers),
+            "the opener that fetches the pack must refuse non-https redirects",
+        )
+
+    def test_fetch_reads_once_per_recv_and_tightens_the_socket_timeout(self) -> None:
+        seen = {"read1": [], "timeouts": []}
+
+        class _Sock:
+            def settimeout(self, value):
+                seen["timeouts"].append(value)
+
+        class _Resp:
+            def __init__(self):
+                self.fp = types.SimpleNamespace(raw=types.SimpleNamespace(_sock=_Sock()))
+                self.chunks = [b"a" * 4]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read1(self, n=-1):
+                seen["read1"].append(n)
+                return self.chunks.pop(0) if self.chunks else b""
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _Resp()
+
+        # deadline = 100 + SAMPLE_PACK_TIMEOUT; the first loop tick sees the
+        # full window, the second leaves SAMPLE_PACK_TIMEOUT - 10 seconds.
+        ticks = iter([100.0, 100.0, 110.0])
+        with patch.object(plugin_api, "_SAMPLE_OPENER", _Opener()), patch.object(
+            plugin_api.time, "monotonic", lambda: next(ticks)
+        ):
+            blob = plugin_api._sample_pack_fetch()
+        self.assertEqual(blob, b"a" * 4)
+        self.assertEqual(seen["read1"], [65536, 65536], "read1 (one recv) is preferred over read()")
+        self.assertEqual(seen["timeouts"], [plugin_api.SAMPLE_PACK_TIMEOUT, plugin_api.SAMPLE_PACK_TIMEOUT - 10.0])
+
+    def test_redirect_hop_shares_the_deadline_and_bounds_the_discarded_body(self) -> None:
+        handler = plugin_api._HttpsOnlyRedirectHandler()
+        seen = {"reads": [], "closed": 0, "opens": []}
+
+        class _Body:
+            def read(self, n=-1):
+                seen["reads"].append(n)
+                if n is None or n < 0:
+                    raise AssertionError("the discarded 3xx body must be read with a bound")
+                return b""
+
+            def close(self):
+                seen["closed"] += 1
+
+        class _Parent:
+            def open(self, req, timeout=None):
+                seen["opens"].append((req.full_url, timeout))
+                return "opened"
+
+        handler.parent = _Parent()
+        req = plugin_api.urllib.request.Request(plugin_api.SAMPLE_PACK_URL)
+        req.timeout = plugin_api.SAMPLE_PACK_TIMEOUT
+        setattr(req, plugin_api._SAMPLE_DEADLINE_ATTR, 100.0)
+        with patch.object(plugin_api.time, "monotonic", lambda: 88.0):
+            out = handler.http_error_302(
+                req, _Body(), 302, "Found", {"location": "https://objects.githubusercontent.com/x.zip"}
+            )
+        self.assertEqual(out, "opened")
+        self.assertEqual(seen["opens"], [("https://objects.githubusercontent.com/x.zip", 12.0)])
+        self.assertEqual(seen["reads"], [65536])
+        self.assertEqual(seen["closed"], 1)
+
+    def test_redirect_hop_gives_up_when_the_deadline_passed(self) -> None:
+        handler = plugin_api._HttpsOnlyRedirectHandler()
+        closed = []
+
+        class _Body:
+            def read(self, n=-1):
+                raise AssertionError("no body read after the deadline")
+
+            def close(self):
+                closed.append(True)
+
+        handler.parent = types.SimpleNamespace(open=lambda *a, **kw: "opened")
+        req = plugin_api.urllib.request.Request(plugin_api.SAMPLE_PACK_URL)
+        req.timeout = plugin_api.SAMPLE_PACK_TIMEOUT
+        setattr(req, plugin_api._SAMPLE_DEADLINE_ATTR, 100.0)
+        with patch.object(plugin_api.time, "monotonic", lambda: 101.0):
+            with self.assertRaises(TimeoutError):
+                handler.http_error_302(
+                    req, _Body(), 302, "Found", {"location": "https://objects.githubusercontent.com/x.zip"}
+                )
+        self.assertEqual(closed, [True])
+
     def test_redirect_handler_refuses_non_https(self) -> None:
         handler = plugin_api._HttpsOnlyRedirectHandler()
         req = plugin_api.urllib.request.Request("https://github.com/lee1985-cn/hermes-status-rail")
-        with self.assertRaises(plugin_api.urllib.error.HTTPError):
-            handler.redirect_request(req, None, 302, "Found", {}, "http://example.test/x.zip")
+        closed = []
+        fp = types.SimpleNamespace(close=lambda: closed.append(True))
+        with self.assertRaises(plugin_api.urllib.error.HTTPError) as ctx:
+            handler.redirect_request(req, fp, 302, "Found", {}, "http://example.test/x.zip")
+        ctx.exception.close()
+        self.assertEqual(closed, [True], "the rejected response body is closed right away")
+        self.assertIsNot(ctx.exception.fp, fp)
         ok = handler.redirect_request(
             req, None, 302, "Found", {}, "https://objects.githubusercontent.com/x.zip"
         )
@@ -555,32 +695,129 @@ class SamplePackTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"{self.base}/sets/sample-look").status_code, 200)
         self.assertFalse(self.set_dir.exists())
 
-    def test_upload_that_loses_its_set_mid_stream_answers_409(self) -> None:
+    def test_corrupt_entry_is_a_502_not_a_local_error(self) -> None:
+        blob = flip_first_entry_data(build_pack())
+        with self.serve(blob):
+            resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack is corrupt")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_unsupported_zip_central_directory_is_a_502(self) -> None:
+        blob = build_pack()
+        with self.serve(blob):
+            with patch.object(plugin_api.zipfile, "ZipFile", side_effect=NotImplementedError("bad version")):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack is not a zip")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_entry_read_does_not_trust_the_zip_header_size(self) -> None:
+        entries = {f"{PREFIX}/videos/{st}.mp4": b"v" for st in plugin_api.STATES}
+        entries[f"{PREFIX}/videos/idle.mp4"] = b"\0" * (8 * 1024 * 1024)
+        # The header lies: it claims the 8 MB clip is 1 byte. Trusting it and
+        # calling an unbounded read() would inflate the whole stream first.
+        blob = tamper_entry_size(build_pack(entries), f"{PREFIX}/videos/idle.mp4", 1)
+        with self.serve(blob):
+            with patch.object(plugin_api, "MAX_VIDEO_BYTES", 1024):
+                tracemalloc.start()
+                try:
+                    resp = self.client.post(f"{self.base}/sample-pack")
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack is corrupt")
+        self.assertLess(peak, 2 * 1024 * 1024, "must not inflate the entry past the header's lie")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_unsafe_directory_entry_rejected(self) -> None:
+        entries = {f"{PREFIX}/videos/{st}.mp4": f"video-{st}".encode() for st in plugin_api.STATES}
+        entries[f"{PREFIX}/../evil/"] = b""
+        blob = build_pack(entries)
+        with self.serve(blob):
+            resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack has an unsafe path")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_symlink_directory_entry_rejected(self) -> None:
+        blob = build_pack(symlink=f"{PREFIX}/evil/")
+        with self.serve(blob):
+            resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack has a symlink entry")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_download_http_error_closes_the_response(self) -> None:
+        closed = []
+
+        class _Fp:
+            def close(self):
+                closed.append(True)
+
+        err = plugin_api.urllib.error.HTTPError(
+            plugin_api.SAMPLE_PACK_URL, 404, "Not Found", {}, _Fp()
+        )
+        with patch.object(plugin_api, "_sample_pack_fetch", side_effect=err):
+            resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(closed, [True], "the failed response is closed instead of left to GC")
+
+    def test_sets_lock_is_not_reentrant(self) -> None:
+        # An RLock would let a second request on the same event loop thread
+        # slip into a locked /sets handler instead of waiting for it.
+        self.assertTrue(plugin_api._SETS_LOCK.acquire(blocking=False))
+        try:
+            self.assertFalse(plugin_api._SETS_LOCK.acquire(blocking=False))
+        finally:
+            plugin_api._SETS_LOCK.release()
+
+    def _upload_racing_a_reinstall(self, filename: str, content: bytes):
+        """Upload while a real sample pack reinstall swaps the set directory.
+
+        The upload streams its temp file into the old directory and takes the
+        lock only at the end; the lock's __enter__ runs a genuine
+        `_install_sample_pack` first, exactly as a concurrent POST /sample-pack
+        would, so the upload then meets a brand-new directory under the same id.
+        """
         blob = build_pack()
         with self.serve(blob):
             self.assertEqual(self.client.post(f"{self.base}/sample-pack").status_code, 200)
-
-        victim = self.set_dir
+        fresh = build_pack({f"{PREFIX}/videos/{st}.mp4": f"new-{st}".encode() for st in plugin_api.STATES})
         real_lock = plugin_api._SETS_LOCK
 
-        class _VanishingLock:
+        class _ReinstallingLock:
             def __enter__(self):
+                with patch.object(plugin_api, "_SETS_LOCK", real_lock), patch.object(
+                    plugin_api, "SAMPLE_PACK_BYTES", len(fresh)
+                ), patch.object(plugin_api, "SAMPLE_PACK_SHA256", hashlib.sha256(fresh).hexdigest()):
+                    plugin_api._install_sample_pack(plugin_api._sample_pack_media(fresh))
                 real_lock.acquire()
-                # A reinstall swapped the directory away while we were streaming.
-                shutil.rmtree(victim, ignore_errors=True)
                 return self
 
             def __exit__(self, *exc):
                 real_lock.release()
                 return False
 
-        with patch.object(plugin_api, "_SETS_LOCK", _VanishingLock()):
-            resp = self.client.post(
+        with patch.object(plugin_api, "_SETS_LOCK", _ReinstallingLock()):
+            return self.client.post(
                 f"{self.base}/sets/sample-look/media/idle?kind=video",
-                files={"file": ("clip.mp4", b"clip-bytes", "video/mp4")},
+                files={"file": (filename, content, "video/mp4")},
             )
+
+    def test_upload_racing_a_reinstall_answers_409_same_extension(self) -> None:
+        resp = self._upload_racing_a_reinstall("clip.mp4", b"clip-bytes")
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(resp.json()["detail"], "set changed during upload")
+        self.assertEqual((self.set_dir / "idle.mp4").read_bytes(), b"new-idle")
+
+    def test_upload_racing_a_reinstall_answers_409_and_keeps_the_new_clip(self) -> None:
+        resp = self._upload_racing_a_reinstall("clip.webm", b"clip-bytes")
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["detail"], "set changed during upload")
+        self.assertEqual((self.set_dir / "idle.mp4").read_bytes(), b"new-idle")
+        self.assertFalse((self.set_dir / "idle.webm").exists())
 
 
 if __name__ == "__main__":

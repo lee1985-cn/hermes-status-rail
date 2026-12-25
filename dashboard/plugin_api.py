@@ -46,6 +46,7 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import sys
 import threading
 import time
@@ -154,7 +155,11 @@ SAMPLE_PACK_TIMEOUT = 20.0
 _SAMPLE_LOCK = threading.Lock()
 # Serializes every write to the sets directory / index.json (the /sets routes
 # and the sample pack install) so a reinstall cannot race a delete or an upload.
-_SETS_LOCK = threading.RLock()
+# A plain Lock, not an RLock: the /sets routes hold it across an await, and a
+# reentrant lock would let a second request on the same event loop thread slip
+# straight through instead of waiting. Every decorated handler must keep a
+# synchronous body (no await inside) so that cannot deadlock.
+_SETS_LOCK = threading.Lock()
 
 
 def _defaults() -> dict:
@@ -521,19 +526,77 @@ def _scan_set_states(set_id: str) -> tuple[dict, bool]:
     return states, complete
 
 
+_SAMPLE_DEADLINE_ATTR = "_sample_pack_deadline"
+
+
+class _BoundedBody:
+    """Bounded reader for the discarded 3xx body.
+
+    The stdlib redirect handler drains a redirect's body with an unbounded
+    `fp.read()`, so a trickling or hostile server could stream it for ever.
+    """
+
+    def __init__(self, fp, limit: int = 65536) -> None:
+        self._fp = fp
+        self._limit = limit
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            n = self._limit
+        return self._fp.read(min(n, self._limit))
+
+    def close(self) -> None:
+        self._fp.close()
+
+
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow redirects only to https (GitHub 302s release assets to
-    objects.githubusercontent.com); refuse a downgrade to http/ftp."""
+    """Follow redirects only to https, all hops sharing one deadline.
+
+    GitHub 302s release assets to objects.githubusercontent.com; a downgrade
+    to http/ftp is refused (and the rejected response body closed right away).
+    Each hop only gets what is left of the whole request's deadline — the
+    stdlib handler would hand every hop a fresh socket timeout — and the
+    discarded 3xx body is read with a bound.
+    """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            if fp is not None:
+                fp.close()
             raise urllib.error.HTTPError(
-                newurl, code, "redirect to non-https blocked", headers, fp
+                newurl, code, "redirect to non-https blocked", headers, None
             )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        deadline = getattr(req, _SAMPLE_DEADLINE_ATTR, None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if fp is not None:
+                    fp.close()
+                raise TimeoutError("sample pack download deadline exceeded")
+            req.timeout = remaining
+        body = _BoundedBody(fp) if fp is not None else None
+        return super().http_error_302(req, body, code, msg, headers)
+
+    # The stdlib class aliases 301/303/307/308 to its own http_error_302 at
+    # class-creation time, so the override above must be aliased too.
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
 
 _SAMPLE_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+
+
+def _tighten_socket_timeout(resp, remaining: float) -> None:
+    """Cap the next socket wait at what is left of the request deadline."""
+    raw = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if raw is None:
+        return
+    try:
+        raw.settimeout(remaining)
+    except OSError:  # closed socket; the read below will surface it
+        pass
 
 
 def _sample_pack_fetch() -> bytes:
@@ -541,23 +604,31 @@ def _sample_pack_fetch() -> bytes:
 
     https only, one deadline for the whole request (a socket timeout alone only
     bounds a single idle read, so a trickle could hold the install lock for
-    minutes), and a bounded read: at most SAMPLE_PACK_BYTES + 1 bytes, so a
-    changed asset cannot balloon memory — the size and sha256 checks in
+    minutes): every read is a single recv (`read1`) after tightening the socket
+    timeout to what is left, and redirect hops share the same deadline. The
+    read is bounded too: at most SAMPLE_PACK_BYTES + 1 bytes, so a changed
+    asset cannot balloon memory — the size and sha256 checks in
     _sample_pack_media reject it either way.
     """
     req = urllib.request.Request(
         SAMPLE_PACK_URL,
         headers={"User-Agent": f"hermes-status-rail/{_version()}"},
     )
-    cap = SAMPLE_PACK_BYTES + 1
     deadline = time.monotonic() + SAMPLE_PACK_TIMEOUT
+    setattr(req, _SAMPLE_DEADLINE_ATTR, deadline)
+    cap = SAMPLE_PACK_BYTES + 1
     chunks: list[bytes] = []
     size = 0
     with _SAMPLE_OPENER.open(req, timeout=SAMPLE_PACK_TIMEOUT) as resp:
         while size < cap:
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError("sample pack download deadline exceeded")
-            chunk = resp.read(min(65536, cap - size))
+            _tighten_socket_timeout(resp, remaining)
+            # read1 returns after at most one recv; resp.read() would loop
+            # inside the buffer until it filled 64 KiB, past the deadline check.
+            read = getattr(resp, "read1", None) or resp.read
+            chunk = read(min(65536, cap - size))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -581,7 +652,16 @@ def _sample_pack_media(blob: bytes) -> dict[tuple[str, str], tuple[str, bytes]]:
         raise HTTPException(status_code=502, detail="sample pack checksum mismatch")
     try:
         archive = zipfile.ZipFile(io.BytesIO(blob))
-    except zipfile.BadZipFile as exc:
+    except (
+        zipfile.BadZipFile,
+        UnicodeDecodeError,
+        NotImplementedError,
+        struct.error,
+        ValueError,
+    ) as exc:
+        # A malformed central directory can raise more than BadZipFile
+        # (unsupported extract_version, bad UTF-8 names, broken extra fields);
+        # all of those are the upstream pack's fault → 502, not a local 500.
         raise HTTPException(status_code=502, detail="sample pack is not a zip") from exc
 
     media: dict[tuple[str, str], tuple[str, bytes]] = {}
@@ -649,11 +729,11 @@ def _sample_pack_media(blob: bytes) -> dict[tuple[str, str], tuple[str, bytes]]:
 def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dict:
     """Write the verified clips as the fixed sample set and register it.
 
-    Everything is written into a temp dir under the media root first, then
-    swapped into `sets/<id>` with os.replace (same filesystem), so a failure
-    half way leaves the previously installed look untouched. The swap and the
-    index update hold `_SETS_LOCK`, the same lock the /sets write routes take,
-    so a concurrent delete or upload cannot interleave with a reinstall.
+    Everything is written into a temp dir under the media root *before*
+    `_SETS_LOCK` is taken; the lock only covers the directory swap and the
+    index update, so writing up to 64 MB of clips never blocks the /sets
+    routes waiting on the same lock. The swap is os.replace (same filesystem),
+    so a failure half way leaves the previously installed look untouched.
     """
     root = _media_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -662,15 +742,15 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
     token = secrets.token_hex(4)
     tmp_dir = root / f".sample-pack-{token}"
     old_dir = root / f".sample-old-{token}"
+    written = 0
 
-    with _SETS_LOCK:
-        try:
-            (tmp_dir / "posters").mkdir(parents=True, exist_ok=True)
-            written = 0
-            for (state, kind), (ext, data) in media.items():
-                dest = tmp_dir / (f"posters/{state}{ext}" if kind == "poster" else f"{state}{ext}")
-                dest.write_bytes(data)
-                written += len(data)
+    try:
+        (tmp_dir / "posters").mkdir(parents=True, exist_ok=True)
+        for (state, kind), (ext, data) in media.items():
+            dest = tmp_dir / (f"posters/{state}{ext}" if kind == "poster" else f"{state}{ext}")
+            dest.write_bytes(data)
+            written += len(data)
+        with _SETS_LOCK:
             had_old = set_dir.exists()
             if had_old:
                 os.replace(set_dir, old_dir)
@@ -680,30 +760,30 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
                 if had_old:
                     os.replace(old_dir, set_dir)
                 raise
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            shutil.rmtree(old_dir, ignore_errors=True)
 
-        index = _load_index()
-        entry = next((item for item in index["sets"] if item["id"] == SAMPLE_PACK_SET_ID), None)
-        if entry is None:
-            name = "示例形象套" if _language() == "zh" else "Sample Look"
-            index["sets"].append(
-                {
-                    "id": SAMPLE_PACK_SET_ID,
-                    "name": name,
-                    "created": datetime.now().astimezone().isoformat(timespec="seconds"),
-                }
-            )
-            if index["active"] is None:
-                index["active"] = SAMPLE_PACK_SET_ID
-            entry = index["sets"][-1]
-            try:
-                _save_index(index)
-            except Exception:
-                # Never leave a look on disk that index.json does not know about.
-                shutil.rmtree(set_dir, ignore_errors=True)
-                raise
+            index = _load_index()
+            entry = next((item for item in index["sets"] if item["id"] == SAMPLE_PACK_SET_ID), None)
+            if entry is None:
+                name = "示例形象套" if _language() == "zh" else "Sample Look"
+                index["sets"].append(
+                    {
+                        "id": SAMPLE_PACK_SET_ID,
+                        "name": name,
+                        "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    }
+                )
+                if index["active"] is None:
+                    index["active"] = SAMPLE_PACK_SET_ID
+                entry = index["sets"][-1]
+                try:
+                    _save_index(index)
+                except Exception:
+                    # Never leave a look on disk that index.json does not know about.
+                    shutil.rmtree(set_dir, ignore_errors=True)
+                    raise
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(old_dir, ignore_errors=True)
     return {
         "ok": True,
         "set_id": SAMPLE_PACK_SET_ID,
@@ -716,8 +796,10 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
 def _sets_locked(fn):
     """Serialize a /sets write route with the sample pack install.
 
-    Those handlers have synchronous bodies (no await inside), so the lock is
-    only held for the few milliseconds the mutation takes.
+    `_SETS_LOCK` is a plain (non-reentrant) Lock held across the await below,
+    so every decorated handler must keep a synchronous body: an await inside
+    would let a second request on the same event loop thread re-enter and
+    deadlock. All of them only touch the index / swap files synchronously.
     """
 
     @functools.wraps(fn)
@@ -1633,6 +1715,11 @@ async def install_sample_pack():
         except HTTPException:
             raise
         except Exception as exc:  # network error: fixed reason, no local paths
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()  # release the response socket now, not at GC
+                except Exception:
+                    pass
             logger.warning("sample pack download failed: %s", type(exc).__name__)
             raise HTTPException(status_code=502, detail="sample pack download failed") from exc
 
@@ -1773,7 +1860,9 @@ async def upload_set_media(
     dest_dir = _safe_media_path(*rel_parts)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = _safe_media_path(*rel_parts, f"{state}{ext}")
-    tmp_path = _safe_media_path(*rel_parts, f".{state}.{kind}.tmp")
+    # Random suffix: two uploads of the same slot must not share a temp file,
+    # and a reinstall that swapped the directory cannot mistake ours for its own.
+    tmp_path = _safe_media_path(*rel_parts, f".{state}.{kind}.{secrets.token_hex(4)}.tmp")
 
     total = 0
     try:
@@ -1786,16 +1875,26 @@ async def upload_set_media(
                 if total > max_bytes:
                     raise HTTPException(status_code=413, detail="file too large")
                 out.write(chunk)
-        for old_ext in allowed:
-            old_path = _safe_media_path(*rel_parts, f"{state}{old_ext}")
-            if old_path != dest_path:
-                old_path.unlink(missing_ok=True)
         with _SETS_LOCK:
-            # A sample pack reinstall swaps the whole set directory; if that
-            # happened during the streamed upload, the temp file is gone.
-            if not dest_dir.is_dir():
+            # A sample pack reinstall (or a delete) swaps the whole set dir; if
+            # that happened while the upload was streaming, our temp file is
+            # gone even though a directory with the same name exists again. The
+            # index plus the temp file itself are the authority on whether this
+            # upload still belongs to the set it started in.
+            index = _load_index()
+            if (
+                not tmp_path.is_file()
+                or not dest_dir.is_dir()
+                or not any(item["id"] == set_id for item in index["sets"])
+            ):
                 raise HTTPException(status_code=409, detail="set changed during upload")
             os.replace(tmp_path, dest_path)
+            # Only now drop the old extensions: doing it before the check would
+            # delete clips a concurrent reinstall had just put in place.
+            for old_ext in allowed:
+                old_path = _safe_media_path(*rel_parts, f"{state}{old_ext}")
+                if old_path != dest_path:
+                    old_path.unlink(missing_ok=True)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

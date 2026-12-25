@@ -54,8 +54,11 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
     export const useRef = value => ({ current: value })
     export const useState = value => {
       const queue = globalThis.__railTestState
-      if (Array.isArray(queue) && queue.length) return [queue.shift(), () => {}]
-      return [value, () => {}]
+      const initial = Array.isArray(queue) && queue.length ? queue.shift() : value
+      const sink = globalThis.__railTestCalls
+      return [initial, next => {
+        if (Array.isArray(sink)) sink.push({ initial: value, next })
+      }]
     }
   `)
   writeFileSync(join(dir, 'jsx-stub.mjs'), `
@@ -1065,6 +1068,33 @@ test('looks drawer sample pack shows the busy state and disables the button whil
   assert.equal(button.props.disabled, true)
 })
 
+test('clicking while a download is in flight does not post the install twice', async () => {
+  const calls = []
+  const { mod } = await loadPlugin({
+    shell: 'portal',
+    restImpl: path => {
+      calls.push(path)
+      return Promise.resolve(SAMPLE_INFO)
+    }
+  })
+  const seen = []
+  globalThis.__railTestCalls = seen
+  try {
+    const tree = renderSetsPanel(mod, SAMPLE_INFO, { sampleBusy: true })
+    const button = findElement(
+      tree,
+      n => n.type === 'button' && n.props && n.props.children === '下载中…'
+    )
+    assert.ok(button)
+    button.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.ok(!calls.includes('/sample-pack'), 'no second install request while one is running')
+    assert.deepEqual(seen.filter(c => c.initial === false).map(c => c.next), [], 'the busy flag stays as it is')
+  } finally {
+    delete globalThis.__railTestCalls
+  }
+})
+
 test('looks drawer sample pack busy flag is independent of the shared busy key', async () => {
   const { mod } = await loadPlugin({ shell: 'portal', restImpl: () => Promise.resolve(SAMPLE_INFO) })
   // Another drawer action in flight (busy='set-1-idle-video') must not hide the
@@ -1086,6 +1116,95 @@ test('looks drawer hides the one-click button when an older backend sends no sam
   )
   assert.ok(link, 'plain zip link stays as the fallback')
   assert.ok(link.props.href.endsWith('/hermes-status-rail-sample-look.zip'))
+})
+
+test('clicking the install button enters and leaves the downloading state', async () => {
+  let release
+  const { mod } = await loadPlugin({
+    shell: 'portal',
+    restImpl: path => {
+      if (path === '/sets') return Promise.resolve(SAMPLE_INFO)
+      if (path === '/sample-pack') return new Promise(resolve => { release = resolve })
+      return Promise.resolve({ available: false })
+    }
+  })
+  const seen = []
+  globalThis.__railTestCalls = seen
+  try {
+    const tree = renderSetsPanel(mod, SAMPLE_INFO)
+    const button = findElement(
+      tree,
+      n => n.type === 'button' && n.props && n.props.children === '一键拉取示例形象包'
+    )
+    assert.ok(button)
+    button.props.onClick()
+    const sampleFlags = () => seen.filter(c => c.initial === false).map(c => c.next)
+    assert.deepEqual(sampleFlags(), [true], 'the busy flag flips before the download answers')
+    release({ ok: true })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(sampleFlags(), [true, false], 'the busy flag clears once the download finished')
+  } finally {
+    delete globalThis.__railTestCalls
+  }
+})
+
+test('a failed install clears the busy flag and shows the error', async () => {
+  const { mod } = await loadPlugin({
+    shell: 'portal',
+    restImpl: path => {
+      if (path === '/sets') return Promise.resolve(SAMPLE_INFO)
+      if (path === '/sample-pack') return Promise.reject(new Error('sample pack download failed'))
+      return Promise.resolve({ available: false })
+    }
+  })
+  const seen = []
+  globalThis.__railTestCalls = seen
+  try {
+    const tree = renderSetsPanel(mod, SAMPLE_INFO)
+    const button = findElement(
+      tree,
+      n => n.type === 'button' && n.props && n.props.children === '一键拉取示例形象包'
+    )
+    button.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.deepEqual(
+      seen.filter(c => c.initial === false).map(c => c.next),
+      [true, false],
+      'the busy flag is cleared on failure too'
+    )
+    const messages = seen.filter(c => c.initial === '' && typeof c.next === 'string' && c.next)
+    assert.ok(
+      messages.some(c => c.next === 'sample pack download failed'),
+      'the failure message reaches the drawer'
+    )
+  } finally {
+    delete globalThis.__railTestCalls
+  }
+})
+
+test('a finished drawer action clears only its own busy key', async () => {
+  const { mod } = await loadPlugin({
+    shell: 'portal',
+    restImpl: () => Promise.resolve(SAMPLE_INFO)
+  })
+  const seen = []
+  globalThis.__railTestCalls = seen
+  try {
+    const tree = renderSetsPanel(mod, SAMPLE_INFO)
+    const button = findElement(
+      tree,
+      n => n.type === 'button' && n.props && n.props.children === '+ 新建一套'
+    )
+    assert.ok(button, 'new-look button present')
+    button.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const cleanups = seen.filter(c => typeof c.next === 'function').map(c => c.next)
+    assert.equal(cleanups.length, 1, 'run() clears the busy key with an updater')
+    assert.equal(cleanups[0]('new'), '', 'the finished action clears its own key')
+    assert.equal(cleanups[0]('other-action'), 'other-action', 'another action keeps its key')
+  } finally {
+    delete globalThis.__railTestCalls
+  }
 })
 
 test('preview row includes done and error so optional clips are easy to check', async () => {
