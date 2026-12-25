@@ -974,7 +974,7 @@ test('looks drawer links to the sample look pack', async () => {
   }
   const link = findElement(
     tree,
-    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/releases/download/')
+    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/hermes-status-rail-sample-look.zip')
   )
   assert.ok(link, 'drawer offers the sample pack download')
   assert.ok(link.props.href.endsWith('/hermes-status-rail-sample-look.zip'))
@@ -1002,7 +1002,7 @@ const SAMPLE_INFO = {
   sample: {
     set_id: 'sample-look',
     installed: false,
-    url: 'https://example.test/releases/download/v0.9.4/hermes-status-rail-sample-look.zip'
+    url: 'https://example.test/sample-look/hermes-status-rail-sample-look.zip'
   }
 }
 
@@ -1025,7 +1025,7 @@ test('looks drawer one-click sample pack: label follows install state and posts 
   // The plain zip link follows the URL the backend hands out.
   const link = findElement(
     tree,
-    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/releases/download/')
+    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/hermes-status-rail-sample-look.zip')
   )
   assert.equal(link.props.href, SAMPLE_INFO.sample.url)
 
@@ -1112,7 +1112,7 @@ test('looks drawer hides the one-click button when an older backend sends no sam
   assert.ok(!treeText(tree).includes('拉取示例形象包'), 'no one-click button without a sample block')
   const link = findElement(
     tree,
-    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/releases/download/')
+    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/hermes-status-rail-sample-look.zip')
   )
   assert.ok(link, 'plain zip link stays as the fallback')
   assert.ok(link.props.href.endsWith('/hermes-status-rail-sample-look.zip'))
