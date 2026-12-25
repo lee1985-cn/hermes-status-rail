@@ -45,6 +45,11 @@ class SetsApiTests(unittest.TestCase):
                 "rotate": {"mode": "manual", "every_min": 360},
                 "pool": 0,
                 "sets": [],
+                "sample": {
+                    "set_id": plugin_api.SAMPLE_PACK_SET_ID,
+                    "installed": False,
+                    "url": plugin_api.SAMPLE_PACK_URL,
+                },
             },
         )
 
@@ -61,6 +66,11 @@ class SetsApiTests(unittest.TestCase):
                 "rotate": {"mode": "manual", "every_min": 360},
                 "pool": 0,
                 "sets": [],
+                "sample": {
+                    "set_id": plugin_api.SAMPLE_PACK_SET_ID,
+                    "installed": False,
+                    "url": plugin_api.SAMPLE_PACK_URL,
+                },
             },
         )
 

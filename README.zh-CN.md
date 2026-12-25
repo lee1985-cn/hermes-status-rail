@@ -103,8 +103,11 @@ videos/milestone.mp4 posters/milestone.jpg
 - 没有形象套时，`media_dir` / `media_map` 照旧作为兜底，老配置不受影响
 - **没有素材也行**：内置头像是代码画的，每个状态有自己的动效——空闲呼吸光环、思考脉冲点、
   干活旋转弧、创作流动弧、里程碑闪星、完成收尾对勾、出错抖动。系统开了「减少动态效果」就静止不动
-- **示例形象包**：想先试试形象套又不想自己画，可以[下载示例形象包](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip)
-  （五个 512×512 视频，每个状态一个，3 秒循环，附封面，CC0 授权）。解压后在**形象**抽屉里逐个上传五个视频即可，抽屉里也有同一个链接
+- **示例形象包**：想先试试形象套又不想自己画，打开**形象**抽屉点「一键拉取示例形象包」：后端下载固定
+  Release 上的那个 zip（[hermes-status-rail-sample-look.zip](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip)，
+  五个 512×512 视频，每个状态一个，3 秒循环，附封面，CC0 授权），校验大小与 sha256 后装成一套叫
+  「示例形象套」的形象。抽屉里仍保留同一个 zip 的链接（手动下载 → 解压 → 逐个上传五个视频）；再点一次
+  是替换同一套，不会多出一套
 
 ### 待办台账（profile 本地集成点）
 
@@ -214,7 +217,10 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 新建的草稿会话、或本进程里还没跑过一轮的续接会话没有这些数字，卡片显示 `—` /「暂无数据」，
 不会画一个假的 0。卡片只做展示，不往 agent 里注入任何提醒。
 
-插件自己不发网络请求、没有遥测、不需要任何凭据、也不起子进程。它会往 Hermes 本地日志写诊断行
+插件自己不发网络请求、没有遥测、不需要任何凭据、也不起子进程——唯一例外是用户点「一键拉取示例形象包」
+那一下：`POST /sample-pack` 去 github.com 拉那一个固定 Release 上的 zip（https、20 秒超时、读取有上限），
+校验大小与 sha256 后装到 `<hermes home>/plugin-data/hermes-status-rail/media/sets/` 下，不往任何地方
+发数据，不点按钮就不会有任何请求。它会往 Hermes 本地日志写诊断行
 （info 级别，同一形态/会话 5 分钟只记一行，会话 id 截断到 12 字符）：桌面端 `POST /diag` 的能力
 上报（插件版本、宿主原子是否可用、六个显示开关、聚焦会话 id 前缀）记 `client diag`；Context 卡调 `/session-stats`
 命中/未命中记 `session-stats ok` / `session-stats miss`；某个日志文件解析失败（如坏 gzip）记
@@ -237,7 +243,7 @@ hermes plugins doctor hermes-status-rail                       # 运行期加载
 
 ```bash
 python3 -m unittest test_hooks                              # agent 半：钩子、快照、设置
-cd dashboard && python3 -m unittest test_plugin_api test_sets test_todos test_session_stats    # HTTP 接口：诊断/状态、形象套、待办台账、会话统计
+cd dashboard && python3 -m unittest test_plugin_api test_sets test_sample_pack test_todos test_session_stats    # HTTP 接口：诊断/状态、形象套、示例形象包、待办台账、会话统计
 node --test tests/desktop_shell.test.mjs                   # 界面半：壳检测、dock/collapsible、data-shell 变化重注册（替换 import 的离线测试，不用浏览器）
 ```
 

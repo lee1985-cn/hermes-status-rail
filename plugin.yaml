@@ -1,7 +1,7 @@
 name: hermes-status-rail
 label: Status Rail
 kind: standalone
-version: 0.9.4
+version: 0.9.5
 description: >
   Right-hand status rail for Hermes: an agent avatar, live state
   (thinking / working / creating / milestone), the current task card driven by
@@ -9,8 +9,11 @@ description: >
   pressure, cumulative session tokens, a compaction count counted by the plugin
   from the agent logs across the session lineage, and session turns /
   tool steps / elapsed time). The built-in avatar is drawn in code and animates
-  per state (inline SVG, respects prefers-reduced-motion); the Looks drawer links
-  to a CC0 sample look pack released as a zip. Agent half turns lifecycle hooks into
+  per state (inline SVG, respects prefers-reduced-motion); the Looks drawer can
+  install a CC0 sample look pack (five clips + covers, released as a zip) in one
+  click — the plugin's only outbound request, a user-triggered download of that
+  pinned Release asset whose size and sha256 are verified before it is
+  installed. Agent half turns lifecycle hooks into
   one JSON snapshot; the desktop half renders it as a native pane and can also
   be served to the browser Webapp. Generic by default: no personal media, no
   personal paths — name, language and avatar are plugin settings. Optional

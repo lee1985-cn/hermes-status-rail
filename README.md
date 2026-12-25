@@ -122,9 +122,12 @@ file editing, no absolute paths, nothing to place by hand.
   when idle, pulsing dots while thinking, a spinning arc while working, a flowing arc while
   creating, twinkling stars on a milestone, a settling check on done, a shake on error. Under
   `prefers-reduced-motion` it holds still
-- **Sample look pack** — to try looks without drawing anything: [download the sample look pack](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip)
-  (five 512×512 clips, one per state, 3 s loops, plus posters, CC0). Unzip it and upload the five
-  clips in the **Looks** drawer — the drawer links to the same zip
+- **Sample look pack** — to try looks without drawing anything, open **Looks** and press
+  **Install sample pack**: the backend downloads the pinned Release zip
+  ([hermes-status-rail-sample-look.zip](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip),
+  five 512×512 clips, one per state, 3 s loops, plus posters, CC0), checks its size and sha256,
+  and installs it as a look called *Sample Look*. The drawer still links to the same zip for a
+  manual install (unzip → upload the five clips). Installing again replaces the same look
 
 ### Pending tasks (a profile-local integration point)
 
@@ -190,8 +193,12 @@ Writes go to the state file and are broadcast to a connected desktop/webapp; the
 settings, `GET /health` reports the state file and media directory, `GET /assets/<path>` serves media
 with a traversal guard.
 
-The plugin itself makes no network calls, has no telemetry, holds no credentials and spawns no
-subprocess. It does write local diagnostic lines to the Hermes log (info level, deduped to one line
+The plugin makes no network calls of its own, has no telemetry, holds no credentials and spawns no
+subprocess. The one exception is the user-triggered **Install sample pack** button: `POST /sample-pack`
+fetches that one pinned Release zip from github.com (https, 20 s timeout, bounded read), verifies its
+size and sha256, and installs it under `<hermes home>/plugin-data/hermes-status-rail/media/sets/` —
+nothing is sent anywhere, and no request happens unless you press the button. It does write local
+diagnostic lines to the Hermes log (info level, deduped to one line
 per shape/session per 5 minutes, session ids truncated to 12 chars): `client diag` from the desktop
 half's `POST /diag` capability report (plugin version, available host atoms, the six show switches,
 focused stored-id prefix),
@@ -279,7 +286,7 @@ hermes plugins doctor hermes-status-rail                       # runtime load an
 
 ```bash
 python3 -m unittest test_hooks                              # agent half: hooks, snapshot, settings
-cd dashboard && python3 -m unittest test_plugin_api test_sets test_todos test_session_stats    # HTTP API: diagnostics/state, avatar sets, pending-task ledger, session stats
+cd dashboard && python3 -m unittest test_plugin_api test_sets test_sample_pack test_todos test_session_stats    # HTTP API: diagnostics/state, avatar sets, sample pack, pending-task ledger, session stats
 node --test tests/desktop_shell.test.mjs                   # UI half: shell detection, dock/collapsible, re-register on data-shell change (stubbed imports, no browser)
 ```
 

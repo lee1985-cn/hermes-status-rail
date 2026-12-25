@@ -117,7 +117,7 @@ async function loadPlugin({ shell, cachedName = '艾玛', failPane = 0, restImpl
       return () => { eventsStopped.push('unsub') }
     },
     onDispose: fn => { disposers.push(fn) },
-    rest: path => state.rest(path),
+    rest: (path, opts) => state.rest(path, opts),
     i18n: { register: () => {}, t: k => k }
   }
   const result = await mod.default.register(ctx)
@@ -978,6 +978,93 @@ test('looks drawer links to the sample look pack', async () => {
   assert.equal(link.props.target, '_blank')
   assert.ok(String(link.props.rel).includes('noopener'))
   assert.equal(link.props.children, '下载示例形象包（zip）')
+})
+
+// Render the Looks drawer with an injected /sets payload (and optional busy key).
+function renderSetsPanel(mod, info, busy) {
+  globalThis.__railTestState = busy === undefined ? [info] : [info, '', busy]
+  try {
+    return mod.SetsPanel({ open: true, onClose: () => {}, lang: 'zh', onChanged: () => {} })
+  } finally {
+    delete globalThis.__railTestState
+  }
+}
+
+const SAMPLE_INFO = {
+  active: null,
+  sets: [],
+  rotate: { mode: 'manual', every_min: 360 },
+  sample: {
+    set_id: 'sample-look',
+    installed: false,
+    url: 'https://example.test/releases/download/v0.9.4/hermes-status-rail-sample-look.zip'
+  }
+}
+
+test('looks drawer one-click sample pack: label follows install state and posts once', async () => {
+  const calls = []
+  const { mod } = await loadPlugin({
+    shell: 'portal',
+    restImpl: (path, opts) => {
+      calls.push([path, opts])
+      if (path === '/sets') return Promise.resolve(SAMPLE_INFO)
+      if (path === '/sample-pack') return Promise.resolve({ ok: true })
+      return Promise.resolve({ available: false })
+    }
+  })
+
+  let tree = renderSetsPanel(mod, SAMPLE_INFO)
+  let text = treeText(tree)
+  assert.ok(text.includes('一键拉取示例形象包'), 'not installed → install label')
+  assert.ok(!text.includes('已安装示例形象套'), 'no installed hint before installing')
+  // The plain zip link follows the URL the backend hands out.
+  const link = findElement(
+    tree,
+    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/releases/download/')
+  )
+  assert.equal(link.props.href, SAMPLE_INFO.sample.url)
+
+  const button = findElement(
+    tree,
+    n => n.type === 'button' && n.props && n.props.children === '一键拉取示例形象包'
+  )
+  assert.ok(button, 'drawer offers the one-click install')
+  button.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const post = calls.find(([path]) => path === '/sample-pack')
+  assert.ok(post, 'clicking the button posts to /sample-pack')
+  assert.equal(post[1] && post[1].method, 'POST')
+
+  const installed = { ...SAMPLE_INFO, sample: { ...SAMPLE_INFO.sample, installed: true } }
+  tree = renderSetsPanel(mod, installed)
+  text = treeText(tree)
+  assert.ok(text.includes('重新拉取示例形象包'), 'installed → reinstall label')
+  assert.ok(text.includes('已安装示例形象套'), 'installed hint')
+})
+
+test('looks drawer sample pack shows the busy state and disables the button while downloading', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal', restImpl: () => Promise.resolve(SAMPLE_INFO) })
+  const tree = renderSetsPanel(mod, SAMPLE_INFO, 'sample')
+  assert.ok(treeText(tree).includes('下载中…'))
+  const button = findElement(
+    tree,
+    n => n.type === 'button' && n.props && n.props.children === '下载中…'
+  )
+  assert.ok(button)
+  assert.equal(button.props.disabled, true)
+})
+
+test('looks drawer hides the one-click button when an older backend sends no sample block', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal' })
+  const legacy = { active: null, sets: [], rotate: { mode: 'manual', every_min: 360 } }
+  const tree = renderSetsPanel(mod, legacy)
+  assert.ok(!treeText(tree).includes('拉取示例形象包'), 'no one-click button without a sample block')
+  const link = findElement(
+    tree,
+    n => n.type === 'a' && n.props && typeof n.props.href === 'string' && n.props.href.includes('/releases/download/')
+  )
+  assert.ok(link, 'plain zip link stays as the fallback')
+  assert.ok(link.props.href.endsWith('/hermes-status-rail-sample-look.zip'))
 })
 
 test('preview row includes done and error so optional clips are easy to check', async () => {

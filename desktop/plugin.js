@@ -19,8 +19,11 @@ const { host, useValue, haptic, atom } = sdk
 const PLUGIN_ID = 'hermes-status-rail'
 
 // Sample look pack (five 512×512 clips + covers, CC0) shipped as a GitHub
-// Release asset. A plain link opened in a new tab: the plugin itself makes no
-// network requests for it.
+// Release asset. Two ways in: the Looks drawer's one-click install asks the
+// backend to download + verify the pinned zip (POST /sample-pack; the backend
+// owns the pinned URL/sha256 and also returns it in GET /sets), and this
+// constant is the plain-link fallback for an older backend that sends no
+// `sample` block.
 const SAMPLE_PACK_URL =
   'https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip'
 
@@ -108,6 +111,10 @@ const MESSAGES = {
     'sets.optional': 'Optional states (empty = reuse idle)',
     'sets.hint': 'One look = five clips (idle / thinking / working / creating / milestone). The cover is the clip’s first frame — tap a thumbnail to change one. Done / error are optional and fall back to idle when left empty.',
     'sets.sample': 'Sample look pack (zip)',
+    'sets.sampleGet': 'Install sample pack',
+    'sets.sampleAgain': 'Reinstall sample pack',
+    'sets.sampleBusy': 'Downloading…',
+    'sets.sampleReady': 'Sample look pack installed',
     'sets.needBackend': 'Backend unavailable — update the plugin.',
     'todo.title': 'Pending tasks',
     'todo.pageTitle': 'Pending tasks',
@@ -205,6 +212,10 @@ const MESSAGES = {
     'sets.optional': '可选状态（留空就沿用空闲的画面）',
     'sets.hint': '一套 = 五个状态视频。封面自动取视频首帧，点缩略图可以手动换。完成/出错两条可选，不传就沿用空闲。',
     'sets.sample': '下载示例形象包（zip）',
+    'sets.sampleGet': '一键拉取示例形象包',
+    'sets.sampleAgain': '重新拉取示例形象包',
+    'sets.sampleBusy': '下载中…',
+    'sets.sampleReady': '已安装示例形象套',
     'sets.needBackend': '后端没就绪，先更新插件。',
     'todo.title': '待办台账',
     'todo.pageTitle': '待办台账',
@@ -990,6 +1001,10 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
   const active = sets.find(s => s.id === activeId) || sets[0] || null
   // Looks the user excluded from the clock; auto rotate cycles this pool only.
   const poolCount = sets.filter(s => s.rotate !== false).length
+  // One-click sample pack. An older backend sends no `sample` block — the row
+  // then keeps just the plain zip link it had before.
+  const sample = info && info.sample && typeof info.sample === 'object' ? info.sample : null
+  const sampleUrl = (sample && typeof sample.url === 'string' && sample.url) || SAMPLE_PACK_URL
 
   const run = (key, fn) => {
     setBusy(key)
@@ -1461,17 +1476,35 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
               style: { fontSize: 10.5, color: 'var(--ui-text-tertiary, #888)', lineHeight: 1.5 },
               children: tr(lang, 'sets.hint')
             }),
-            jsx('a', {
-              href: SAMPLE_PACK_URL,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-              style: {
-                alignSelf: 'flex-start',
-                fontSize: 11,
-                color: COLORS.idle,
-                textDecoration: 'none'
-              },
-              children: tr(lang, 'sets.sample')
+            jsxs('div', {
+              style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+              children: [
+                sample
+                  ? pill(
+                      busy === 'sample'
+                        ? tr(lang, 'sets.sampleBusy')
+                        : tr(lang, sample.installed ? 'sets.sampleAgain' : 'sets.sampleGet'),
+                      () =>
+                        run('sample', () =>
+                          rest('/sample-pack', { method: 'POST', timeoutMs: 120000 })
+                        ),
+                      { accent: COLORS.idle, disabled: busy === 'sample' }
+                    )
+                  : null,
+                jsx('a', {
+                  href: sampleUrl,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  style: { fontSize: 11, color: COLORS.idle, textDecoration: 'none' },
+                  children: tr(lang, 'sets.sample')
+                }),
+                sample && sample.installed
+                  ? jsx('span', {
+                      style: { fontSize: 10.5, color: 'var(--ui-text-tertiary, #888)' },
+                      children: tr(lang, 'sets.sampleReady')
+                    })
+                  : null
+              ]
             }),
             sets.length
               ? jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 }, children: sets.map(setRow) })
