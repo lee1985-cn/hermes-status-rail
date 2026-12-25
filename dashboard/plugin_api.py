@@ -529,21 +529,20 @@ def _scan_set_states(set_id: str) -> tuple[dict, bool]:
 _SAMPLE_DEADLINE_ATTR = "_sample_pack_deadline"
 
 
-class _BoundedBody:
-    """Bounded reader for the discarded 3xx body.
+class _DiscardedBody:
+    """Stand-in for a 3xx response body the redirect handler throws away.
 
-    The stdlib redirect handler drains a redirect's body with an unbounded
-    `fp.read()`, so a trickling or hostile server could stream it for ever.
+    The stdlib handler drains it with `fp.read()` "so the connection can be
+    reused", but urllib opens a fresh connection per request anyway — and
+    draining is a free slot for a trickling server to hold the request well
+    past the deadline. Closing without reading is enough.
     """
 
-    def __init__(self, fp, limit: int = 65536) -> None:
+    def __init__(self, fp) -> None:
         self._fp = fp
-        self._limit = limit
 
     def read(self, n: int = -1) -> bytes:
-        if n is None or n < 0:
-            n = self._limit
-        return self._fp.read(min(n, self._limit))
+        return b""
 
     def close(self) -> None:
         self._fp.close()
@@ -566,7 +565,14 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise urllib.error.HTTPError(
                 newurl, code, "redirect to non-https blocked", headers, None
             )
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # The stdlib builds a fresh Request and copies nothing custom: without
+        # this the deadline would be lost after the first hop and every later
+        # hop would get a full-length socket timeout again.
+        deadline = getattr(req, _SAMPLE_DEADLINE_ATTR, None)
+        if new is not None and deadline is not None:
+            setattr(new, _SAMPLE_DEADLINE_ATTR, deadline)
+        return new
 
     def http_error_302(self, req, fp, code, msg, headers):
         deadline = getattr(req, _SAMPLE_DEADLINE_ATTR, None)
@@ -577,7 +583,7 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
                     fp.close()
                 raise TimeoutError("sample pack download deadline exceeded")
             req.timeout = remaining
-        body = _BoundedBody(fp) if fp is not None else None
+        body = _DiscardedBody(fp) if fp is not None else None
         return super().http_error_302(req, body, code, msg, headers)
 
     # The stdlib class aliases 301/303/307/308 to its own http_error_302 at
@@ -778,8 +784,13 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
                 try:
                     _save_index(index)
                 except Exception:
-                    # Never leave a look on disk that index.json does not know about.
+                    # Never leave a look on disk that index.json does not know
+                    # about: drop the unregistered new dir, and put back the one
+                    # it replaced so a failed first registration does not destroy
+                    # a look that was already there.
                     shutil.rmtree(set_dir, ignore_errors=True)
+                    if had_old:
+                        os.replace(old_dir, set_dir)
                     raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

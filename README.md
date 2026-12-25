@@ -195,7 +195,7 @@ with a traversal guard.
 
 The plugin makes no network calls of its own, has no telemetry, holds no credentials and spawns no
 subprocess. The one exception is the user-triggered **Install sample pack** button: `POST /sample-pack`
-fetches that one pinned Release zip from github.com (https only — a redirect anywhere else is refused — one 20 s deadline for the whole request, bounded read), verifies its
+fetches that one pinned Release zip from github.com (https only — any redirect to a non-https URL is refused — one 20 s deadline for the whole request including every redirect hop, bounded read), verifies its
 size and sha256, and installs it under `<hermes home>/plugin-data/hermes-status-rail/media/sets/` —
 nothing is sent anywhere, and no request happens unless you press the button. It does write local
 diagnostic lines to the Hermes log (info level, deduped to one line

@@ -253,15 +253,13 @@ class SamplePackTests(unittest.TestCase):
         self.assertEqual(seen["read1"], [65536, 65536], "read1 (one recv) is preferred over read()")
         self.assertEqual(seen["timeouts"], [plugin_api.SAMPLE_PACK_TIMEOUT, plugin_api.SAMPLE_PACK_TIMEOUT - 10.0])
 
-    def test_redirect_hop_shares_the_deadline_and_bounds_the_discarded_body(self) -> None:
+    def test_redirect_hop_shares_the_deadline_and_never_drains_the_body(self) -> None:
         handler = plugin_api._HttpsOnlyRedirectHandler()
         seen = {"reads": [], "closed": 0, "opens": []}
 
         class _Body:
             def read(self, n=-1):
                 seen["reads"].append(n)
-                if n is None or n < 0:
-                    raise AssertionError("the discarded 3xx body must be read with a bound")
                 return b""
 
             def close(self):
@@ -269,7 +267,8 @@ class SamplePackTests(unittest.TestCase):
 
         class _Parent:
             def open(self, req, timeout=None):
-                seen["opens"].append((req.full_url, timeout))
+                req.timeout = timeout
+                seen["opens"].append(req)
                 return "opened"
 
         handler.parent = _Parent()
@@ -281,9 +280,40 @@ class SamplePackTests(unittest.TestCase):
                 req, _Body(), 302, "Found", {"location": "https://objects.githubusercontent.com/x.zip"}
             )
         self.assertEqual(out, "opened")
-        self.assertEqual(seen["opens"], [("https://objects.githubusercontent.com/x.zip", 12.0)])
-        self.assertEqual(seen["reads"], [65536])
+        self.assertEqual(len(seen["opens"]), 1)
+        hop2 = seen["opens"][0]
+        self.assertEqual(hop2.full_url, "https://objects.githubusercontent.com/x.zip")
+        self.assertEqual(hop2.timeout, 12.0)
+        self.assertEqual(getattr(hop2, plugin_api._SAMPLE_DEADLINE_ATTR), 100.0)
+        self.assertEqual(seen["reads"], [], "the discarded body is closed, not drained")
         self.assertEqual(seen["closed"], 1)
+
+    def test_second_hop_tightens_its_timeout_to_the_same_deadline(self) -> None:
+        handler = plugin_api._HttpsOnlyRedirectHandler()
+        opened = []
+
+        class _Parent:
+            def open(self, req, timeout=None):
+                req.timeout = timeout
+                opened.append(req)
+                return "opened"
+
+        handler.parent = _Parent()
+        req = plugin_api.urllib.request.Request(plugin_api.SAMPLE_PACK_URL)
+        req.timeout = plugin_api.SAMPLE_PACK_TIMEOUT
+        setattr(req, plugin_api._SAMPLE_DEADLINE_ATTR, 100.0)
+        body = types.SimpleNamespace(read=lambda n=-1: b"", close=lambda: None)
+        with patch.object(plugin_api.time, "monotonic", lambda: 88.0):
+            handler.http_error_302(req, body, 302, "Found", {"location": "https://a.example/1.zip"})
+        hop2 = opened[0]
+        self.assertEqual(hop2.timeout, 12.0)
+        with patch.object(plugin_api.time, "monotonic", lambda: 95.0):
+            handler.http_error_302(hop2, body, 302, "Found", {"location": "https://b.example/2.zip"})
+        self.assertEqual(len(opened), 2)
+        self.assertEqual(opened[1].timeout, 5.0, "the third hop sees only 5 s left of the same deadline")
+        with patch.object(plugin_api.time, "monotonic", lambda: 100.5):
+            with self.assertRaises(TimeoutError):
+                handler.http_error_302(opened[1], body, 302, "Found", {"location": "https://c.example/3.zip"})
 
     def test_redirect_hop_gives_up_when_the_deadline_passed(self) -> None:
         handler = plugin_api._HttpsOnlyRedirectHandler()
@@ -678,6 +708,23 @@ class SamplePackTests(unittest.TestCase):
         self.assertEqual(resp.json()["detail"], "sample pack install failed")
         self.assertFalse(self.set_dir.exists(), "no look on disk without an index entry")
         self.assertEqual(self.client.get(f"{self.base}/sets").json()["sample"]["installed"], False)
+
+    def test_failed_registration_puts_back_the_look_it_replaced(self) -> None:
+        # A look directory that exists without an index entry (e.g. a crash
+        # between swap and index write): a failed first registration must not
+        # destroy it — the old directory goes back where it was.
+        self.set_dir.mkdir(parents=True, exist_ok=True)
+        (self.set_dir / "idle.mp4").write_bytes(b"old-clip")
+        blob = build_pack()
+        with self.serve(blob):
+            with patch.object(plugin_api, "_save_index", side_effect=OSError("no space")):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual((self.set_dir / "idle.mp4").read_bytes(), b"old-clip")
+        self.assertEqual(
+            [p.name for p in self.set_dir.iterdir() if p.name != "idle.mp4"], [],
+            "the new clips do not stay next to the restored look",
+        )
 
     def test_delete_of_the_sample_look_is_refused_while_installing(self) -> None:
         blob = build_pack()
