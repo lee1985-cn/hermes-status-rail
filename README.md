@@ -126,7 +126,7 @@ file editing, no absolute paths, nothing to place by hand.
   **Install sample pack**: the backend downloads the pinned Release zip
   ([hermes-status-rail-sample-look.zip](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip),
   five 512×512 clips, one per state, 3 s loops, plus posters, CC0), checks its size and sha256,
-  and installs it as a look called *Sample Look*. The drawer still links to the same zip for a
+  and installs it as a look called *Sample Look* (*示例形象套* when the backend language resolves to zh). The drawer still links to the same zip for a
   manual install (unzip → upload the five clips). Installing again replaces the same look
 
 ### Pending tasks (a profile-local integration point)
@@ -195,7 +195,7 @@ with a traversal guard.
 
 The plugin makes no network calls of its own, has no telemetry, holds no credentials and spawns no
 subprocess. The one exception is the user-triggered **Install sample pack** button: `POST /sample-pack`
-fetches that one pinned Release zip from github.com (https, 20 s timeout, bounded read), verifies its
+fetches that one pinned Release zip from github.com (https only — a redirect anywhere else is refused — one 20 s deadline for the whole request, bounded read), verifies its
 size and sha256, and installs it under `<hermes home>/plugin-data/hermes-status-rail/media/sets/` —
 nothing is sent anywhere, and no request happens unless you press the button. It does write local
 diagnostic lines to the Hermes log (info level, deduped to one line

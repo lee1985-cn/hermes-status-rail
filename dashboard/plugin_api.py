@@ -33,6 +33,7 @@ No personal path is baked into the code.
 from __future__ import annotations
 
 import asyncio
+import functools
 import gzip
 import hashlib
 import importlib.machinery
@@ -49,8 +50,11 @@ import sys
 import threading
 import time
 import types
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -144,11 +148,13 @@ SAMPLE_PACK_SHA256 = "c786b20e80fbd20dcfb3852bf95804123f7512cb9f0db1584636389389
 SAMPLE_PACK_BYTES = 431061
 # Fixed id so a second install replaces the same look instead of piling up copies.
 SAMPLE_PACK_SET_ID = "sample-look"
-SAMPLE_PACK_MAX_DOWNLOAD = 16 * 1024 * 1024
 SAMPLE_PACK_MAX_UNZIPPED = 64 * 1024 * 1024
 SAMPLE_PACK_MAX_ENTRIES = 64
 SAMPLE_PACK_TIMEOUT = 20.0
 _SAMPLE_LOCK = threading.Lock()
+# Serializes every write to the sets directory / index.json (the /sets routes
+# and the sample pack install) so a reinstall cannot race a delete or an upload.
+_SETS_LOCK = threading.RLock()
 
 
 def _defaults() -> dict:
@@ -515,18 +521,48 @@ def _scan_set_states(set_id: str) -> tuple[dict, bool]:
     return states, complete
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to https (GitHub 302s release assets to
+    objects.githubusercontent.com); refuse a downgrade to http/ftp."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(
+                newurl, code, "redirect to non-https blocked", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAMPLE_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+
+
 def _sample_pack_fetch() -> bytes:
     """Fetch the pinned sample pack zip (blocking; patched in tests).
 
-    Reads at most SAMPLE_PACK_BYTES + 1 so a changed asset cannot balloon memory;
-    the size and sha256 checks in _sample_pack_media reject it either way.
+    https only, one deadline for the whole request (a socket timeout alone only
+    bounds a single idle read, so a trickle could hold the install lock for
+    minutes), and a bounded read: at most SAMPLE_PACK_BYTES + 1 bytes, so a
+    changed asset cannot balloon memory — the size and sha256 checks in
+    _sample_pack_media reject it either way.
     """
     req = urllib.request.Request(
         SAMPLE_PACK_URL,
         headers={"User-Agent": f"hermes-status-rail/{_version()}"},
     )
-    with urllib.request.urlopen(req, timeout=SAMPLE_PACK_TIMEOUT) as resp:  # noqa: S310 - fixed https URL
-        return resp.read(SAMPLE_PACK_BYTES + 1)
+    cap = SAMPLE_PACK_BYTES + 1
+    deadline = time.monotonic() + SAMPLE_PACK_TIMEOUT
+    chunks: list[bytes] = []
+    size = 0
+    with _SAMPLE_OPENER.open(req, timeout=SAMPLE_PACK_TIMEOUT) as resp:
+        while size < cap:
+            if time.monotonic() > deadline:
+                raise TimeoutError("sample pack download deadline exceeded")
+            chunk = resp.read(min(65536, cap - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    return b"".join(chunks)
 
 
 def _sample_pack_media(blob: bytes) -> dict[tuple[str, str], tuple[str, bytes]]:
@@ -536,7 +572,8 @@ def _sample_pack_media(blob: bytes) -> dict[tuple[str, str], tuple[str, bytes]]:
     installed (LICENSE / README.md in the pack are ignored). Rejects, with a
     fixed short reason and nothing written, on: wrong size or sha256, not a zip,
     too many entries, an absolute / `..` / backslash path, a symlink entry, an
-    entry over the per-kind limit, and a pack missing any required state clip.
+    entry over the per-kind limit, more unzipped bytes than the whole-pack
+    budget, a corrupt entry, and a pack missing any required state clip.
     """
     if len(blob) != SAMPLE_PACK_BYTES:
         raise HTTPException(status_code=502, detail="sample pack size mismatch")
@@ -554,15 +591,23 @@ def _sample_pack_media(blob: bytes) -> dict[tuple[str, str], tuple[str, bytes]]:
         if len(infos) > SAMPLE_PACK_MAX_ENTRIES:
             raise HTTPException(status_code=502, detail="sample pack has too many entries")
         for info in infos:
-            if info.is_dir():
-                continue
-            # Unix mode lives in the top 16 bits; S_IFLNK = 0o120000.
+            # Unix mode lives in the top 16 bits; S_IFLNK = 0o120000. Checked
+            # before the directory early-out so a symlink or `../` directory
+            # entry is rejected too, not silently skipped.
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise HTTPException(status_code=502, detail="sample pack has a symlink entry")
             name = info.filename
-            parts = name.split("/")
-            if name.startswith("/") or "\\" in name or any(p in ("", ".", "..") for p in parts):
+            trimmed = name.rstrip("/")
+            parts = trimmed.split("/")
+            if (
+                name.startswith("/")
+                or "\\" in name
+                or not trimmed
+                or any(p in ("", ".", "..") for p in parts)
+            ):
                 raise HTTPException(status_code=502, detail="sample pack has an unsafe path")
+            if info.is_dir():
+                continue
             if len(parts) != 3 or parts[1] not in ("videos", "posters"):
                 continue
             kind = "video" if parts[1] == "videos" else "poster"
@@ -571,10 +616,22 @@ def _sample_pack_media(blob: bytes) -> dict[tuple[str, str], tuple[str, bytes]]:
             if not dot or stem not in ALL_STATES or ext not in _kind_extensions(kind):
                 continue
             limit = MAX_VIDEO_BYTES if kind == "video" else MAX_POSTER_BYTES
-            # Bounded read: never decompress more than limit + 1 bytes of an entry
-            # (the zip header's size is attacker-controlled, the read is not).
-            with archive.open(info) as handle:
-                data = handle.read(limit + 1)
+            # Bounded read: never decompress more than the smaller of the
+            # per-kind limit and what is left of the whole-pack budget (the zip
+            # header's file_size is attacker-controlled, the read is not).
+            read_cap = min(limit, max(0, SAMPLE_PACK_MAX_UNZIPPED - total)) + 1
+            try:
+                with archive.open(info) as handle:
+                    data = handle.read(read_cap)
+            except (
+                zipfile.BadZipFile,
+                zlib.error,
+                OSError,
+                EOFError,
+                NotImplementedError,
+                RuntimeError,
+            ) as exc:
+                raise HTTPException(status_code=502, detail="sample pack is corrupt") from exc
             if len(data) > limit:
                 raise HTTPException(status_code=502, detail="sample pack entry too large")
             total += len(data)
@@ -594,7 +651,9 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
 
     Everything is written into a temp dir under the media root first, then
     swapped into `sets/<id>` with os.replace (same filesystem), so a failure
-    half way leaves the previously installed look untouched.
+    half way leaves the previously installed look untouched. The swap and the
+    index update hold `_SETS_LOCK`, the same lock the /sets write routes take,
+    so a concurrent delete or upload cannot interleave with a reinstall.
     """
     root = _media_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -604,41 +663,47 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
     tmp_dir = root / f".sample-pack-{token}"
     old_dir = root / f".sample-old-{token}"
 
-    try:
-        (tmp_dir / "posters").mkdir(parents=True, exist_ok=True)
-        written = 0
-        for (state, kind), (ext, data) in media.items():
-            dest = tmp_dir / (f"posters/{state}{ext}" if kind == "poster" else f"{state}{ext}")
-            dest.write_bytes(data)
-            written += len(data)
-        had_old = set_dir.exists()
-        if had_old:
-            os.replace(set_dir, old_dir)
+    with _SETS_LOCK:
         try:
-            os.replace(tmp_dir, set_dir)
-        except Exception:
+            (tmp_dir / "posters").mkdir(parents=True, exist_ok=True)
+            written = 0
+            for (state, kind), (ext, data) in media.items():
+                dest = tmp_dir / (f"posters/{state}{ext}" if kind == "poster" else f"{state}{ext}")
+                dest.write_bytes(data)
+                written += len(data)
+            had_old = set_dir.exists()
             if had_old:
-                os.replace(old_dir, set_dir)
-            raise
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        shutil.rmtree(old_dir, ignore_errors=True)
+                os.replace(set_dir, old_dir)
+            try:
+                os.replace(tmp_dir, set_dir)
+            except Exception:
+                if had_old:
+                    os.replace(old_dir, set_dir)
+                raise
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            shutil.rmtree(old_dir, ignore_errors=True)
 
-    index = _load_index()
-    entry = next((item for item in index["sets"] if item["id"] == SAMPLE_PACK_SET_ID), None)
-    if entry is None:
-        name = "示例形象套" if _language() == "zh" else "Sample Look"
-        index["sets"].append(
-            {
-                "id": SAMPLE_PACK_SET_ID,
-                "name": name,
-                "created": datetime.now().astimezone().isoformat(timespec="seconds"),
-            }
-        )
-        if index["active"] is None:
-            index["active"] = SAMPLE_PACK_SET_ID
-        entry = index["sets"][-1]
-        _save_index(index)
+        index = _load_index()
+        entry = next((item for item in index["sets"] if item["id"] == SAMPLE_PACK_SET_ID), None)
+        if entry is None:
+            name = "示例形象套" if _language() == "zh" else "Sample Look"
+            index["sets"].append(
+                {
+                    "id": SAMPLE_PACK_SET_ID,
+                    "name": name,
+                    "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+                }
+            )
+            if index["active"] is None:
+                index["active"] = SAMPLE_PACK_SET_ID
+            entry = index["sets"][-1]
+            try:
+                _save_index(index)
+            except Exception:
+                # Never leave a look on disk that index.json does not know about.
+                shutil.rmtree(set_dir, ignore_errors=True)
+                raise
     return {
         "ok": True,
         "set_id": SAMPLE_PACK_SET_ID,
@@ -646,6 +711,21 @@ def _install_sample_pack(media: dict[tuple[str, str], tuple[str, bytes]]) -> dic
         "files": len(media),
         "bytes": written,
     }
+
+
+def _sets_locked(fn):
+    """Serialize a /sets write route with the sample pack install.
+
+    Those handlers have synchronous bodies (no await inside), so the lock is
+    only held for the few milliseconds the mutation takes.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        with _SETS_LOCK:
+            return await fn(*args, **kwargs)
+
+    return wrapper
 
 
 @router.get("/health")
@@ -1539,27 +1619,42 @@ async def install_sample_pack():
     """Download the pinned sample look pack and install it as a look.
 
     The plugin's only outbound request, and only on this explicit call. The
-    download runs off the event loop; everything that touches the media dir
-    happens under one non-blocking lock so a double click answers 409 instead
-    of racing two installs.
+    download, the verification and the disk writes each run off the event loop;
+    one non-blocking lock makes a double click answer 409 instead of racing two
+    installs. Failures keep the download and the local install apart: a network
+    error is 502, a local disk error is 500 — both with a fixed short reason and
+    no local paths.
     """
     if not _SAMPLE_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="sample pack install already running")
     try:
-        blob = await asyncio.to_thread(_sample_pack_fetch)
-        media = _sample_pack_media(blob)
-        info = _install_sample_pack(media)
-    except HTTPException:
-        raise
-    except Exception as exc:  # network / OS error: fixed reason, no local paths
-        logger.warning("sample pack install failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="sample pack download failed") from exc
+        try:
+            blob = await asyncio.to_thread(_sample_pack_fetch)
+        except HTTPException:
+            raise
+        except Exception as exc:  # network error: fixed reason, no local paths
+            logger.warning("sample pack download failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=502, detail="sample pack download failed") from exc
+
+        try:
+            info = await asyncio.to_thread(_prepare_sample_pack, blob)
+        except HTTPException:
+            raise
+        except Exception as exc:  # local disk error: fixed reason, no local paths
+            logger.warning("sample pack install failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=500, detail="sample pack install failed") from exc
     finally:
         _SAMPLE_LOCK.release()
     return info
 
 
+def _prepare_sample_pack(blob: bytes) -> dict:
+    """Verify the downloaded bytes and install them (runs in a worker thread)."""
+    return _install_sample_pack(_sample_pack_media(blob))
+
+
 @router.post("/sets", status_code=201)
+@_sets_locked
 async def create_set(payload: dict | None = Body(default=None)):
     """Create a new avatar set directory and register it in index.json."""
     index = _load_index()
@@ -1585,6 +1680,7 @@ async def create_set(payload: dict | None = Body(default=None)):
 
 
 @router.put("/sets/active")
+@_sets_locked
 async def set_active(payload: dict = Body(...)):
     """Set the active avatar set id."""
     raw_id = payload.get("id")
@@ -1597,6 +1693,7 @@ async def set_active(payload: dict = Body(...)):
 
 
 @router.put("/sets/rotate")
+@_sets_locked
 async def set_rotate(payload: dict | None = Body(default=None)):
     """Update rotation mode and/or interval minutes."""
     data = payload or {}
@@ -1624,6 +1721,7 @@ async def set_rotate(payload: dict | None = Body(default=None)):
 
 
 @router.put("/sets/{set_id:path}/rotate")
+@_sets_locked
 async def set_set_rotate(set_id: str, payload: dict | None = Body(default=None)):
     """Include or exclude one set in auto rotation (`{"enabled": false}` skips it)."""
     _validate_set_id(set_id)
@@ -1639,6 +1737,7 @@ async def set_set_rotate(set_id: str, payload: dict | None = Body(default=None))
 
 
 @router.patch("/sets/{set_id:path}")
+@_sets_locked
 async def rename_set(set_id: str, payload: dict = Body(...)):
     """Rename an existing avatar set."""
     _validate_set_id(set_id)
@@ -1691,7 +1790,12 @@ async def upload_set_media(
             old_path = _safe_media_path(*rel_parts, f"{state}{old_ext}")
             if old_path != dest_path:
                 old_path.unlink(missing_ok=True)
-        os.replace(tmp_path, dest_path)
+        with _SETS_LOCK:
+            # A sample pack reinstall swaps the whole set directory; if that
+            # happened during the streamed upload, the temp file is gone.
+            if not dest_dir.is_dir():
+                raise HTTPException(status_code=409, detail="set changed during upload")
+            os.replace(tmp_path, dest_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -1702,6 +1806,7 @@ async def upload_set_media(
 
 
 @router.delete("/sets/{set_id:path}/media/{state}")
+@_sets_locked
 async def delete_set_media(set_id: str, state: str, kind: str = Query(default="video")):
     """Delete all files for a set's given state and media kind."""
     _validate_media_params(set_id, state, kind)
@@ -1716,9 +1821,13 @@ async def delete_set_media(set_id: str, state: str, kind: str = Query(default="v
 
 
 @router.delete("/sets/{set_id:path}")
+@_sets_locked
 async def delete_set(set_id: str):
     """Delete an avatar set directory and fall back active if needed."""
     _validate_set_id(set_id)
+    if set_id == SAMPLE_PACK_SET_ID and _SAMPLE_LOCK.locked():
+        # Otherwise the install in flight would write the look straight back.
+        raise HTTPException(status_code=409, detail="sample pack install in progress")
     index = _load_index()
     _find_set(index, set_id)
 

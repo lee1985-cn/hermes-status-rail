@@ -11,7 +11,9 @@ import contextlib
 import hashlib
 import io
 import os
+import shutil
 import tempfile
+import tracemalloc
 import unittest
 import zipfile
 from pathlib import Path
@@ -82,6 +84,105 @@ class SamplePackTests(unittest.TestCase):
         if not self.media_root.is_dir():
             return []
         return sorted(p.name for p in self.media_root.iterdir() if p.name.startswith(".sample"))
+
+    # --- the pinned constants and the download itself -----------------------
+
+    def test_pinned_constants_are_well_formed_and_shared_with_frontend(self) -> None:
+        self.assertRegex(plugin_api.SAMPLE_PACK_SHA256, r"^[0-9a-f]{64}$")
+        self.assertGreater(plugin_api.SAMPLE_PACK_BYTES, 0)
+        self.assertLessEqual(plugin_api.SAMPLE_PACK_BYTES, plugin_api.SAMPLE_PACK_MAX_UNZIPPED)
+        self.assertRegex(
+            plugin_api.SAMPLE_PACK_URL,
+            r"^https://github\.com/[^/]+/[^/]+/releases/download/v\d+\.\d+\.\d+/"
+            r"hermes-status-rail-sample-look\.zip$",
+        )
+        js = (Path(plugin_api.__file__).resolve().parent.parent / "desktop" / "plugin.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(plugin_api.SAMPLE_PACK_URL, js, "frontend fallback link uses the same pinned URL")
+
+    def test_fetch_uses_pinned_url_timeout_and_bounded_read(self) -> None:
+        seen: dict = {}
+        payload = b"x" * (plugin_api.SAMPLE_PACK_BYTES + 5000)
+
+        class _Resp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._pos = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                if n == -1:
+                    raise AssertionError("read() must be bounded")
+                chunk = self._data[self._pos : self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                seen["url"] = req.full_url
+                seen["timeout"] = timeout
+                seen["ua"] = req.get_header("User-agent")
+                return _Resp(payload)
+
+        with patch.object(plugin_api, "_SAMPLE_OPENER", _Opener()):
+            blob = plugin_api._sample_pack_fetch()
+        self.assertEqual(seen["url"], plugin_api.SAMPLE_PACK_URL)
+        self.assertEqual(seen["timeout"], plugin_api.SAMPLE_PACK_TIMEOUT)
+        self.assertIn("hermes-status-rail/", seen["ua"])
+        self.assertEqual(len(blob), plugin_api.SAMPLE_PACK_BYTES + 1)
+
+    def test_fetch_gives_up_when_the_total_deadline_passes(self) -> None:
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return b"x" * 8
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _Resp()
+
+        # First monotonic() call sets the deadline, the next one is already past it.
+        ticks = iter([0.0, 10_000.0])
+        with patch.object(plugin_api, "_SAMPLE_OPENER", _Opener()), patch.object(
+            plugin_api.time, "monotonic", lambda: next(ticks)
+        ):
+            with self.assertRaises(TimeoutError):
+                plugin_api._sample_pack_fetch()
+
+    def test_network_failure_turns_into_the_fixed_502(self) -> None:
+        class _Opener:
+            def open(self, req, timeout=None):
+                raise TimeoutError("trickled past the deadline")
+
+        with patch.object(plugin_api, "_SAMPLE_OPENER", _Opener()):
+            resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack download failed")
+        self.assertNotIn("trickled", resp.text)
+        self.assertFalse(self.set_dir.exists())
+
+    def test_redirect_handler_refuses_non_https(self) -> None:
+        handler = plugin_api._HttpsOnlyRedirectHandler()
+        req = plugin_api.urllib.request.Request("https://github.com/lee1985-cn/hermes-status-rail")
+        with self.assertRaises(plugin_api.urllib.error.HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://example.test/x.zip")
+        ok = handler.redirect_request(
+            req, None, 302, "Found", {}, "https://objects.githubusercontent.com/x.zip"
+        )
+        self.assertEqual(ok.full_url, "https://objects.githubusercontent.com/x.zip")
+
+    # --- the install -------------------------------------------------------
 
     def test_install_creates_look_registers_it_and_marks_installed(self) -> None:
         blob = build_pack()
@@ -336,6 +437,150 @@ class SamplePackTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in listed["sets"]], [plugin_api.SAMPLE_PACK_SET_ID])
         self.assertTrue(listed["sets"][0]["complete"])
         self.assertEqual(self.leftovers(), [])
+
+
+    def test_whole_pack_budget_is_enforced(self) -> None:
+        blob = build_pack({f"{PREFIX}/videos/{st}.mp4": b"v" * 100 for st in plugin_api.STATES})
+        with self.serve(blob):
+            with patch.object(plugin_api, "SAMPLE_PACK_MAX_UNZIPPED", 300):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack too large")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_poster_limit_is_enforced_separately_from_video_limit(self) -> None:
+        blob = build_pack()  # posters are "poster-<state>" (12 bytes), videos 10
+        with self.serve(blob):
+            with patch.object(plugin_api, "MAX_POSTER_BYTES", 4):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack entry too large")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_zip_bomb_entry_is_cut_off_by_the_bounded_read(self) -> None:
+        entries = {f"{PREFIX}/videos/{st}.mp4": b"v" for st in plugin_api.STATES}
+        # 2 MB of zeros compresses to a few hundred bytes; the header honestly
+        # says 2 MB, and the read must stop at the limit instead of inflating it.
+        entries[f"{PREFIX}/videos/idle.mp4"] = b"\0" * (2 * 1024 * 1024)
+        blob = build_pack(entries)
+        with self.serve(blob):
+            with patch.object(plugin_api, "MAX_VIDEO_BYTES", 1024):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack entry too large")
+        self.assertFalse(self.set_dir.exists())
+
+    def test_zip_entry_read_stays_within_the_remaining_budget(self) -> None:
+        entries = {f"{PREFIX}/videos/{st}.mp4": b"v" for st in plugin_api.STATES}
+        entries[f"{PREFIX}/videos/idle.mp4"] = b"\0" * (8 * 1024 * 1024)  # compresses to a few KB
+        blob = build_pack(entries)
+        with self.serve(blob):
+            with patch.object(plugin_api, "SAMPLE_PACK_MAX_UNZIPPED", 1024):
+                tracemalloc.start()
+                try:
+                    resp = self.client.post(f"{self.base}/sample-pack")
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.json()["detail"], "sample pack too large")
+        self.assertLess(peak, 2 * 1024 * 1024, "must not inflate the entry to find out it is too big")
+
+    def test_first_install_name_follows_backend_language(self) -> None:
+        blob = build_pack()
+        with self.serve(blob):
+            with patch.object(plugin_api, "_language", lambda: "en"):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["name"], "Sample Look")
+
+        self.assertEqual(self.client.delete(f"{self.base}/sets/sample-look").status_code, 200)
+        with self.serve(blob):
+            with patch.object(plugin_api, "_language", lambda: "zh"):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["name"], "示例形象套")
+
+    def test_swap_failure_restores_the_previous_look(self) -> None:
+        good = build_pack()
+        with self.serve(good):
+            self.assertEqual(self.client.post(f"{self.base}/sample-pack").status_code, 200)
+        before = (self.set_dir / "idle.mp4").read_bytes()
+
+        real_replace = plugin_api.os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:  # 1: set_dir → old_dir, 2: tmp → set_dir
+                raise OSError("disk full")
+            return real_replace(src, dst)
+
+        second = build_pack({f"{PREFIX}/videos/{st}.mp4": b"v2" for st in plugin_api.STATES})
+        with self.serve(second):
+            with patch.object(plugin_api.os, "replace", side_effect=flaky):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(calls["n"], 3, "old dir must be moved back after the failed swap")
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.json()["detail"], "sample pack install failed")
+        self.assertEqual((self.set_dir / "idle.mp4").read_bytes(), before)
+        listed = self.client.get(f"{self.base}/sets").json()
+        self.assertEqual([s["id"] for s in listed["sets"]], [plugin_api.SAMPLE_PACK_SET_ID])
+        self.assertTrue(listed["sets"][0]["complete"])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_index_write_failure_removes_the_unregistered_look(self) -> None:
+        blob = build_pack()
+        with self.serve(blob):
+            with patch.object(plugin_api, "_save_index", side_effect=OSError("no space")):
+                resp = self.client.post(f"{self.base}/sample-pack")
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.json()["detail"], "sample pack install failed")
+        self.assertFalse(self.set_dir.exists(), "no look on disk without an index entry")
+        self.assertEqual(self.client.get(f"{self.base}/sets").json()["sample"]["installed"], False)
+
+    def test_delete_of_the_sample_look_is_refused_while_installing(self) -> None:
+        blob = build_pack()
+        with self.serve(blob):
+            self.assertEqual(self.client.post(f"{self.base}/sample-pack").status_code, 200)
+        self.assertTrue(plugin_api._SAMPLE_LOCK.acquire(blocking=False))
+        try:
+            resp = self.client.delete(f"{self.base}/sets/sample-look")
+        finally:
+            plugin_api._SAMPLE_LOCK.release()
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["detail"], "sample pack install in progress")
+        self.assertTrue(self.set_dir.is_dir())
+        # Once the install is over the delete goes through again.
+        self.assertEqual(self.client.delete(f"{self.base}/sets/sample-look").status_code, 200)
+        self.assertFalse(self.set_dir.exists())
+
+    def test_upload_that_loses_its_set_mid_stream_answers_409(self) -> None:
+        blob = build_pack()
+        with self.serve(blob):
+            self.assertEqual(self.client.post(f"{self.base}/sample-pack").status_code, 200)
+
+        victim = self.set_dir
+        real_lock = plugin_api._SETS_LOCK
+
+        class _VanishingLock:
+            def __enter__(self):
+                real_lock.acquire()
+                # A reinstall swapped the directory away while we were streaming.
+                shutil.rmtree(victim, ignore_errors=True)
+                return self
+
+            def __exit__(self, *exc):
+                real_lock.release()
+                return False
+
+        with patch.object(plugin_api, "_SETS_LOCK", _VanishingLock()):
+            resp = self.client.post(
+                f"{self.base}/sets/sample-look/media/idle?kind=video",
+                files={"file": ("clip.mp4", b"clip-bytes", "video/mp4")},
+            )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["detail"], "set changed during upload")
 
 
 if __name__ == "__main__":

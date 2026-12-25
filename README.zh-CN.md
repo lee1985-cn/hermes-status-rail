@@ -106,7 +106,7 @@ videos/milestone.mp4 posters/milestone.jpg
 - **示例形象包**：想先试试形象套又不想自己画，打开**形象**抽屉点「一键拉取示例形象包」：后端下载固定
   Release 上的那个 zip（[hermes-status-rail-sample-look.zip](https://github.com/lee1985-cn/hermes-status-rail/releases/download/v0.9.4/hermes-status-rail-sample-look.zip)，
   五个 512×512 视频，每个状态一个，3 秒循环，附封面，CC0 授权），校验大小与 sha256 后装成一套叫
-  「示例形象套」的形象。抽屉里仍保留同一个 zip 的链接（手动下载 → 解压 → 逐个上传五个视频）；再点一次
+  「示例形象套」的形象（英文环境下叫 *Sample Look*，套名按后端语言定）。抽屉里仍保留同一个 zip 的链接（手动下载 → 解压 → 逐个上传五个视频）；再点一次
   是替换同一套，不会多出一套
 
 ### 待办台账（profile 本地集成点）
@@ -218,7 +218,7 @@ markdown 也在时，栏里再加摘要块（总数、按卡点分组计数、�
 不会画一个假的 0。卡片只做展示，不往 agent 里注入任何提醒。
 
 插件自己不发网络请求、没有遥测、不需要任何凭据、也不起子进程——唯一例外是用户点「一键拉取示例形象包」
-那一下：`POST /sample-pack` 去 github.com 拉那一个固定 Release 上的 zip（https、20 秒超时、读取有上限），
+那一下：`POST /sample-pack` 去 github.com 拉那一个固定 Release 上的 zip（只走 https，跳到别处一律拒绝；整次请求 20 秒上限、读取有上限），
 校验大小与 sha256 后装到 `<hermes home>/plugin-data/hermes-status-rail/media/sets/` 下，不往任何地方
 发数据，不点按钮就不会有任何请求。它会往 Hermes 本地日志写诊断行
 （info 级别，同一形态/会话 5 分钟只记一行，会话 id 截断到 12 字符）：桌面端 `POST /diag` 的能力

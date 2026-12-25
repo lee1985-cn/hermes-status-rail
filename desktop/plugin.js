@@ -979,6 +979,9 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
   const [busy, setBusy] = useState('')
   const [renaming, setRenaming] = useState('')
   const [draft, setDraft] = useState('')
+  // Own flag, not the shared `busy` key: the sample pack download takes seconds
+  // and any other click in the drawer would otherwise clear "downloading…".
+  const [sampleBusy, setSampleBusy] = useState(false)
 
   const load = () => {
     rest('/sets')
@@ -1016,7 +1019,20 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
         if (onChanged) onChanged()
       })
       .catch(e => setErr(String((e && e.message) || e)))
-      .then(() => setBusy(''))
+      .then(() => setBusy(cur => (cur === key ? '' : cur)))
+  }
+
+  const installSample = () => {
+    if (sampleBusy) return
+    setSampleBusy(true)
+    setErr('')
+    rest('/sample-pack', { method: 'POST', timeoutMs: 120000 })
+      .then(() => {
+        load()
+        if (onChanged) onChanged()
+      })
+      .catch(e => setErr(String((e && e.message) || e)))
+      .then(() => setSampleBusy(false))
   }
 
   const upload = (setId, state, kind, file) => {
@@ -1481,14 +1497,11 @@ function SetsPanel({ open, onClose, lang, onChanged }) {
               children: [
                 sample
                   ? pill(
-                      busy === 'sample'
+                      sampleBusy
                         ? tr(lang, 'sets.sampleBusy')
                         : tr(lang, sample.installed ? 'sets.sampleAgain' : 'sets.sampleGet'),
-                      () =>
-                        run('sample', () =>
-                          rest('/sample-pack', { method: 'POST', timeoutMs: 120000 })
-                        ),
-                      { accent: COLORS.idle, disabled: busy === 'sample' }
+                      installSample,
+                      { accent: COLORS.idle, disabled: sampleBusy }
                     )
                   : null,
                 jsx('a', {

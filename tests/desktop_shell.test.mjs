@@ -980,11 +980,13 @@ test('looks drawer links to the sample look pack', async () => {
   assert.equal(link.props.children, '下载示例形象包（zip）')
 })
 
-// Render the Looks drawer with an injected /sets payload (and optional busy key).
-function renderSetsPanel(mod, info, busy) {
-  globalThis.__railTestState = busy === undefined ? [info] : [info, '', busy]
+// Render the Looks drawer with an injected /sets payload. useState order in
+// SetsPanel: info, err, busy, renaming, draft, sampleBusy.
+function renderSetsPanel(mod, info, opts = {}) {
+  const { busy = '', sampleBusy = false, onChanged = () => {} } = opts
+  globalThis.__railTestState = [info, '', busy, '', '', sampleBusy]
   try {
-    return mod.SetsPanel({ open: true, onClose: () => {}, lang: 'zh', onChanged: () => {} })
+    return mod.SetsPanel({ open: true, onClose: () => {}, lang: 'zh', onChanged })
   } finally {
     delete globalThis.__railTestState
   }
@@ -1024,16 +1026,25 @@ test('looks drawer one-click sample pack: label follows install state and posts 
   )
   assert.equal(link.props.href, SAMPLE_INFO.sample.url)
 
+  let changed = 0
+  tree = renderSetsPanel(mod, SAMPLE_INFO, { onChanged: () => { changed += 1 } })
   const button = findElement(
     tree,
     n => n.type === 'button' && n.props && n.props.children === '一键拉取示例形象包'
   )
   assert.ok(button, 'drawer offers the one-click install')
+  const setsBefore = calls.filter(([path]) => path === '/sets').length
   button.props.onClick()
   await new Promise(resolve => setTimeout(resolve, 0))
   const post = calls.find(([path]) => path === '/sample-pack')
   assert.ok(post, 'clicking the button posts to /sample-pack')
   assert.equal(post[1] && post[1].method, 'POST')
+  assert.equal(post[1].timeoutMs, 120000, 'the download gets the long timeout')
+  assert.ok(
+    calls.filter(([path]) => path === '/sets').length > setsBefore,
+    'the drawer reloads /sets after installing'
+  )
+  assert.equal(changed, 1, 'onChanged fires so the rail picks up the new look')
 
   const installed = { ...SAMPLE_INFO, sample: { ...SAMPLE_INFO.sample, installed: true } }
   tree = renderSetsPanel(mod, installed)
@@ -1044,7 +1055,7 @@ test('looks drawer one-click sample pack: label follows install state and posts 
 
 test('looks drawer sample pack shows the busy state and disables the button while downloading', async () => {
   const { mod } = await loadPlugin({ shell: 'portal', restImpl: () => Promise.resolve(SAMPLE_INFO) })
-  const tree = renderSetsPanel(mod, SAMPLE_INFO, 'sample')
+  const tree = renderSetsPanel(mod, SAMPLE_INFO, { sampleBusy: true })
   assert.ok(treeText(tree).includes('下载中…'))
   const button = findElement(
     tree,
@@ -1052,6 +1063,16 @@ test('looks drawer sample pack shows the busy state and disables the button whil
   )
   assert.ok(button)
   assert.equal(button.props.disabled, true)
+})
+
+test('looks drawer sample pack busy flag is independent of the shared busy key', async () => {
+  const { mod } = await loadPlugin({ shell: 'portal', restImpl: () => Promise.resolve(SAMPLE_INFO) })
+  // Another drawer action in flight (busy='set-1-idle-video') must not hide the
+  // install label, and the sample flag must not hide the other actions either.
+  const tree = renderSetsPanel(mod, SAMPLE_INFO, { busy: 'set-1-idle-video' })
+  const text = treeText(tree)
+  assert.ok(text.includes('一键拉取示例形象包'), 'shared busy key does not switch the sample label')
+  assert.ok(!text.includes('下载中…'))
 })
 
 test('looks drawer hides the one-click button when an older backend sends no sample block', async () => {
