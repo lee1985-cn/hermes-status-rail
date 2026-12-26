@@ -1,0 +1,69 @@
+# Minimal CI for a Hermes plugin repo (Python syntax + manifest sanity + offline desktop tests).
+# Verified on Python 3.11.15 and node:20. Keep heredoc body / EOF at the same indent as the
+# command line: YAML block-scalar dedent then puts all three at column 0.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python syntax & manifest sanity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install minimal validation dependency
+        run: python -m pip install pyyaml==6.0.2
+      - name: Syntax check (py_compile)
+        run: python -m py_compile __init__.py test_hooks.py dashboard/*.py
+      - name: Validate plugin.yaml, config.defaults.json, and dashboard/manifest.json
+        run: |
+          python - << 'EOF'
+          import json
+          from pathlib import Path
+          import yaml
+          plugin = yaml.safe_load(Path("plugin.yaml").read_text(encoding="utf-8"))
+          for key in ("name", "version", "requires_hermes", "provides_hooks", "config_schema"):
+              assert key in plugin, f"missing {key} in plugin.yaml"
+          defaults = json.loads(Path("config.defaults.json").read_text(encoding="utf-8"))
+          schema_keys = set(plugin["config_schema"].keys())
+          default_keys = set(defaults.keys())
+          assert schema_keys == default_keys, (
+              f"config mismatch: schema-defaults={schema_keys - default_keys}, "
+              f"defaults-schema={default_keys - schema_keys}"
+          )
+          manifest = json.loads(Path("dashboard/manifest.json").read_text(encoding="utf-8"))
+          assert manifest.get("name") == plugin["name"], "manifest name mismatch"
+          api_file = Path("dashboard") / manifest["api"]
+          assert api_file.is_file(), f"missing dashboard api file: {api_file}"
+          print("Manifest and config sanity OK")
+          EOF
+  desktop:
+    name: Desktop shell offline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run desktop_shell.test.mjs
+        run: node --test tests/desktop_shell.test.mjs
